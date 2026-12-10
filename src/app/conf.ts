@@ -1,21 +1,27 @@
 /** 设备默认画像、公共 query 与 URL 拼装 */
 import type { Dev, Ids } from './types.js'
 
-/** 40.5.0 真机抓包默认值（清除数据全新安装的注册报文） */
-export const DEV: Dev = {
+/** 本次进程启动时刻：真机所有请求的 first_launch_timestamp 都是冷启动秒，不是装机时间 */
+export const BOOT_TS = Math.floor(Date.now() / 1000)
+
+/**
+ * 41.5.0 真机手机画像（2026-12-10）：服务端已对 40.5.0 下发 1049「版本过低」强制升级，
+ * 版本四元组必须同步抬到 41.5.0 才能继续走 passport。
+ */
+const PHONE: Dev = {
   aid: 1128,
   appName: 'aweme',
   packageName: 'com.ss.android.ugc.aweme',
-  versionCode: 400500,
-  versionName: '40.5.0',
-  manifestVersionCode: 400501,
-  updateVersionCode: 40509900,
+  versionCode: 410500,
+  versionName: '41.5.0',
+  manifestVersionCode: 410501,
+  updateVersionCode: 41509900,
   devicePlatform: 'android',
   os: 'android',
   osApi: 37,
   osVersion: '17',
   build: 'CP2A.260605.016',
-  romVersion: 'PLC110_17.0.0.100(CN01)',
+  romVersion: 'PLC110_16.0.10.500(CN01)',
   resolution: '1272*2603',
   dpi: 560,
   deviceType: 'PLC110',
@@ -27,17 +33,50 @@ export const DEV: Dev = {
   mccMnc: '46011',
   ssmix: 'a',
   appTheme: 'light',
+  pad: false,
 }
+
+/**
+ * 扫码走 pad 专属通道，服务端会把请求形态与设备画像交叉校验：
+ * 模拟器抓包（唯一能走通扫码的样本）声明 AOSP 平板 / Android 15 / 1920*1080，
+ * 手机画像即使带 is_android_pad=1 也会在确认阶段判 7。
+ */
+const PAD: Dev = {
+  ...PHONE,
+  osApi: 35,
+  osVersion: '15',
+  build: 'SQ1A.220205.002',
+  romVersion: 'V417IR release-keys',
+  resolution: '1920*1080',
+  dpi: 280,
+  deviceType: 'AOSP on Intel Platform',
+  deviceBrand: 'SAMSUNG',
+  mccMnc: '46000',
+  pad: true,
+}
+
+/**
+ * 注册画像必须与业务请求一致：平板画像跑手机号登录会被 passport 判 1049（版本过低/非官方渠道），
+ * 手机画像跑扫码又会在确认阶段判 7。默认手机画像，扫码链路用 APP_PAD=1 启动进程。
+ */
+export const DEV: Dev = process.env.APP_PAD === '1' ? PAD : PHONE
+
+/** 扫码固定用平板画像，与进程级 DEV 无关 */
+export const QR_DEV: Dev = PAD
 
 export const QR_HOST = 'aweme.snssdk.com'
 export const IM_HOST = 'api5-social-m-jj.amemv.com'
 
-/** Android App UA（Cronet 版本与 40.5.0 抓包一致） */
+/**
+ * Android App UA：语言必须跟随画像——真机手机是 zh_CN，模拟器平板是 zh_CN_#Hans，
+ * 两边抓包都只在自己那套语言下走通。
+ */
 export function ua (dev: Dev): string {
-  return `com.ss.android.ugc.aweme/${dev.manifestVersionCode} (Linux; U; Android ${dev.osVersion}; zh_CN; ${dev.deviceType}; Build/${dev.build}; Cronet/TTNetVersion:295fdb87 2026-08-31 QuicVersion:462f352c 2026-08-31)`
+  const lang = dev.pad ? 'zh_CN_#Hans' : 'zh_CN'
+  return `com.ss.android.ugc.aweme/${dev.manifestVersionCode} (Linux; U; Android ${dev.osVersion}; ${lang}; ${dev.deviceType}; Build/${dev.build}; Cronet/TTNetVersion:295fdb87 2026-08-31 QuicVersion:462f352c 2026-08-31)`
 }
 
-/** 账户面板参数：只有 account/info、login_device/list、token/beat 这类接口带，登录接口带上会被判 7 */
+/** 面板参数：40.5.0 的 account/info 与扫码登录都带，缺了服务端按非端上客户端回 7 */
 const PANEL: Array<[string, string | number]> = [
   ['sec_sdk_version', 67765248],
   ['ttnet_sdk_version', '4.2.301.9-douyin'],
@@ -79,9 +118,22 @@ export function passportQuery (dev: Dev, ids: Partial<Ids>, extra: Record<string
     ['host_abi', dev.hostAbi],
     ['package', dev.packageName],
     ['appTheme', dev.appTheme],
+    // 40.5.0 真机 send_code 的端上标准字段：缺项会让服务端按旧版/非端上客户端处理，直接回 7
+    ['cronet_version', '295fdb87_2026-08-31'],
+    ['ttnet_version', '4.2.301.9-douyin'],
+    ['last_deeplink_update_version_code', 0],
+    ['is_guest_mode', 0],
+    ['app_type', 'normal'],
+    ['minor_status', 0],
+    ['is_preinstall', 0],
+    ['need_personal_recommend', 1],
+    ['is_android_pad', dev.pad ? 1 : 0],
+    ['is_pad_landscape', dev.pad ? 1 : 0],
+    ['is_android_fold', 0],
     ['use_store_region_cookie', 1],
   ]
   for (const [k, v] of base) q.append(k, String(v))
+  q.set('first_launch_timestamp', String(BOOT_TS))
   idQuery(q, ids)
   for (const [k, v] of Object.entries(extra)) q.set(k, String(v))
   return q
@@ -111,7 +163,7 @@ export function socialQuery (dev: Dev, ids: Partial<Ids>, extra: Record<string, 
     ['update_version_code', dev.updateVersionCode],
     ['package', dev.packageName],
     ['mcc_mnc', dev.mccMnc],
-    ['first_launch_timestamp', ids.first_install ?? ''],
+    ['first_launch_timestamp', BOOT_TS],
     ['last_deeplink_update_version_code', 0],
     ['cpu_support64', dev.cpuSupport64],
     ['host_abi', dev.hostAbi],
@@ -121,7 +173,8 @@ export function socialQuery (dev: Dev, ids: Partial<Ids>, extra: Record<string, 
     ['appTheme', dev.appTheme],
     ['is_preinstall', 0],
     ['need_personal_recommend', 1],
-    ['is_android_pad', 0],
+    ['is_android_pad', dev.pad ? 1 : 0],
+    ['is_pad_landscape', dev.pad ? 1 : 0],
     ['is_android_fold', 0],
   ]
   for (const [k, v] of base) if (String(v) !== '') q.append(k, String(v))
@@ -140,10 +193,17 @@ function idQuery (q: URLSearchParams, ids: Partial<Ids>): void {
   for (const [k, v] of pairs) if (v) q.append(k, v)
 }
 
-/** 账户面板接口：在登录 query 上追加面板参数，scene 真机取 normal */
+/** 面板参数在真机报文里紧跟 is_from_ttaccountsdk，位置与顺序都照抄 */
 export function panelQuery (q: URLSearchParams, scene = 'normal'): URLSearchParams {
-  const out = new URLSearchParams(q)
-  for (const [k, v] of PANEL) out.append(k, String(v))
+  const out = new URLSearchParams()
+  let done = false
+  for (const [k, v] of q) {
+    out.append(k, v)
+    if (!done && k === 'is_from_ttaccountsdk') {
+      for (const [pk, pv] of PANEL) out.append(pk, String(pv))
+      done = true
+    }
+  }
   out.append('is_from_iesaccountsaas', '1')
   out.append('scene', scene)
   return out

@@ -1,18 +1,22 @@
-/** 1105 滑块本地验证页：官方 bdturing SDK 在本次决策上完成验证，通过后上层自动回填票据重发 */
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+﻿/**
+ * 1105 滑块本地验证页：完全复刻 App 的做法——页面用官方 1030 资源，SDK 通过 JSB 桥
+ * 把 /captcha/* 交给「原生」发（由本机 Node 转发），而不是在浏览器里直接 XHR。
+ * 网页 XHR 形态与 App 通道参数矛盾是此前恒 5014 的根因。
+ */
+import { readFileSync } from 'node:fs'
 import * as http from 'node:http'
 import * as os from 'node:os'
 import { join } from 'node:path'
 import { createLog } from '../session/log.js'
-import { findAsset } from '../asset.js'
+import { assetDir } from '../asset.js'
 import { solve } from './auto.js'
+import type { GetRes, Net } from './auto.js'
 import type { Auth } from './auth.js'
 import type { Challenge } from './captcha.js'
 import type { Dev, Ids } from './types.js'
 import { request, type Res } from './http.js'
 import { soSign } from './so/index.js'
 import { ua } from './conf.js'
-import { headOf } from './api.js'
 
 const log = createLog({ tag: 'slide' })
 
@@ -31,13 +35,61 @@ function appHost (challenge: Challenge): string {
   }
   return 'https://verify-lf.zijieapi.com'
 }
+
 const PAGE_HOST = 'https://verify.zijieapi.com'
 /** HAR 里 /captcha/* 只带这一个 cookie；串入 passport 会话会暴露「同一 did 既像浏览器又持有 App 会话」 */
 const CAPTCHA_COOKIE = 'ticket_guard_has_set_public_key=1'
 
-/** 内置 SDK 副本；缺失时留空，让上层跳过滑块 */
-const SDK_DIR = findAsset('captcha.1.0.0.1007.js')
-const SDK_FILE = SDK_DIR ? join(SDK_DIR, 'captcha.1.0.0.1007.js') : ''
+/**
+ * 验证页必须用 1.0.0.1030 那份资源：1007 的网页 SDK 产出的验证体，服务端一律判 5014；
+ * 换成原生 App 内置的 1030 页面（同一份 captcha.js + index.wasm）后同一决策可通过。
+ */
+const RMC = 'captcha.1.0.0.1030.html'
+const SDK = 'captcha.1.0.0.1030.js'
+const WASM = 'index.wasm'
+/** 资源缺失时留空，让上层跳过滑块而不是起一个必然失败的页 */
+const RMC_DIR = (() => {
+  try {
+    return assetDir(RMC)
+  } catch {
+    return ''
+  }
+})()
+
+/**
+ * App 的 JSB 桥：SDK 看到 window.JS2NativeBridge 存在就把 call 交给它，
+ * 因此这里直接接管，不再走 bytedance:// 的 iframe 协议（浏览器里那条路必失败）。
+ * 返回的 data 必须是原生回调的 __params.data，SDK 内部按普通响应对象消费。
+ */
+const PAGE_BRIDGE = `(function () {
+  var s = window.__slide = window.__slide || { get: null, verify: '', result: null };
+  function path(u) { try { return new URL(u, location.href).pathname } catch (e) { return '' } }
+  function post(func, params, cb) {
+    var body = JSON.stringify({ func: func, params: params || {} });
+    fetch('/jsb', { method: 'POST', headers: { 'content-type': 'application/json' }, body: body })
+      .then(function (r) { return r.text() })
+      .then(function (t) {
+        var d = {};
+        try { d = JSON.parse(t) } catch (e) { d = { content: t } }
+        var p = path((params || {}).url || '');
+        if (/\\/captcha\\/get$/.test(p)) s.get = d;
+        if (/\\/captcha\\/verify$/.test(p)) s.verify = t;
+        if (String(func || '').indexOf('verifyResult') >= 0) s.result = params;
+        if (cb) cb(d);
+      })
+      .catch(function () { if (cb) cb({}) });
+  }
+  window.JS2NativeBridge = {
+    call: function (func, params, cb) { post(func, params, cb) },
+    on: function () { return true },
+    off: function () { return true },
+    trigger: function () { return true }
+  };
+  window.Native2JSBridge = {
+    _fetchQueue: function () { return '[]' },
+    _handleMessageFromApp: function () { return '{}' }
+  };
+})();`
 
 export interface SlideOpts {
   /** 监听端口，默认 8787 */
@@ -73,164 +125,56 @@ export interface Slide {
   close(): void
 }
 
-/** verify_center 是验证中心下发给网页/H5 的决策：改写成 App 通道后「声明」与验证体来源矛盾，实测 5014 */
-function h5 (): boolean {
-  return process.env.DY_H5 === '1'
-}
-
-/** 真机滑块通道固定上报整屏 1272*2800；passport 其他接口声明的是可用区 1272*2603，两者不能混用 */
-function captchaResolution (): string {
-  return process.env.DY_CAPTCHA_RESOLUTION ?? '1272*2800'
-}
-
-/** 真机 /captcha/get|verify 的 App 通道参数（HAR 抄录）；浏览器形态的 UA + web 参数会被判 5014 */
-function appQuery (dev: Dev, ids: Ids, subtype: string): URLSearchParams {
-  const did = ids.device_id
-  const base: Array<[string, string | number]> = [
-    ['aid', dev.aid],
-    ['lang', 'zh'],
-    ['bd_version', '1.0.0.1007'],
-    ['subtype', subtype],
-    ['mode', subtype],
-    ['did', did],
-    ['device_id', did],
-    ['os_name', dev.os],
-    ['platform', 'app'],
-    ['os_type', 0],
-    ['h5_sdk_version', '3.5.81'],
-    ['webdriver', 'false'],
-    ['tmp', Date.now()],
-    ['verify_host', 'https://verify.zijieapi.com/'],
-    ['app_name', dev.appName],
-    ['locale', 'zh_CN'],
-    ['ch', dev.channel],
-    ['channel', dev.channel],
-    ['iid', ids.iid],
-    ['vc', dev.versionName],
-    // 真机字段名就是拼错的 app_verison，改名会少一个参数
-    ['app_verison', dev.versionName],
-    ['region', 'cn'],
-    ['use_native_report', 1],
-    ['use_jsb_request', 1],
-    ['verify_cancellable', 0],
-    ['orientation', 0],
-    ['resolution', captchaResolution()],
-    ['sdk_version', '4.2.1.cn'],
-    ['os_version', dev.osVersion],
-    ['device_brand', dev.deviceBrand],
-    ['device_model', dev.deviceType],
-    ['version_code', dev.manifestVersionCode],
-    ['version_name', dev.versionName],
-    ['device_type', dev.deviceType],
-    ['device_platform', dev.devicePlatform],
-    ['use_dialog_size_v2', 1],
-  ]
-  const q = new URLSearchParams()
-  for (const [k, v] of base) q.set(k, String(v))
-  return q
-}
-
-/**
- * 把页面 SDK 发往 verify.zijieapi.com 的 /captcha/* 改写成真机 App 请求。
- * 必须保留 SDK 自己的 query：页面 SDK 会把 challenge 绑定的加密字段塞在 URL 里，
- * 整包重建只剩抄来的常量，服务端就认不出这是它自己下发的环境。
- * a_bogus / msToken 由页面 SDK 按当前环境现算，删掉等于让一条自报 app 的请求缺环境凭据：
- * 实测删掉恒 5014，保留才有 200。
- */
-function rewrite (target: string, dev: Dev, ids: Ids, challenge: Challenge): string {
-  const u = new URL(target)
-  const q = new URLSearchParams(u.searchParams)
-  for (const [k, v] of appQuery(dev, ids, challenge.subtype || 'slide')) q.set(k, v)
-  // 防重放时间戳每条请求都要现算
-  q.set('tmp', String(Date.now()))
-  // 只有 verify 把 verify_data 换成整包 decision（含 verify_ticket / log_id），
-  // 这是「通过后记到哪个 challenge」的关联凭据；get 保留 SDK 自己的值，
-  // 它带的是本次 get 的 challenge 上下文，换掉会被判两个请求不属于同一次挑战
-  if (/\/captcha\/verify$/i.test(u.pathname)) {
-    const d: Record<string, unknown> = { ...challenge.decision }
-    if (!d['verify_ticket'] && challenge.verifyTicket) d['verify_ticket'] = challenge.verifyTicket
-    q.delete('verify_data')
-    q.append('verify_data', JSON.stringify(d))
-  }
-  return `${appHost(challenge)}${u.pathname}?${q.toString()}`
-}
-
 const esc = (v: unknown): string => JSON.stringify(v).replace(/</g, '\\u003c')
 
 /**
- * 自建验证页：不代理官方 rmc 页，因为官方页会把浏览器指纹塞进 env 上报，
- * 与 App 通道声明的设备互相矛盾，bdturing 直接回 5014。
- * 轨迹与加密体由官方 SDK 自己算。env 也必须是 SDK 原样采集：SDK 会检测 navigator/WebGL
- * 上的 JS 覆盖（defineProperty），命中后会把 GPU/触摸数据抹掉，服务端判环境不可信 → 5014。
- * 所以这里不做任何指纹改写，移动形态只通过 Playwright 的 UA/视口/触摸真实模拟。
+ * 页面 query 抄自 App 抓到的 TuringVerifyWebView.loadUrl（hook_captcha3.out 第 50 行）。
+ * use_jsb_request/use_native_report 必须为 1：App 就是靠 JSB 把请求交给原生，
+ * 关掉它 SDK 会用页面 XHR，环境与 App 通道矛盾。
+ * 整包决策内联进 HTML，而不是塞地址栏：有几 KB，二维码扫不动；页面只在加载时解析一次。
  */
-function page (decision: Record<string, unknown>, dev: Dev, ids: Ids): string {
-  const info = {
-    aid: dev.aid,
-    appName: dev.appName,
+function pageQuery (dev: Dev, ids: Ids, challenge: Challenge): Record<string, string> {
+  return {
+    verify_host: 'https://verify.zijieapi.com/',
+    aid: String(dev.aid),
     lang: 'zh',
-    // H5 通道下 did 会被 SDK 透传进 /captcha/get，服务端按参数错误拒绝；App 通道由 rewrite 统一补
-    did: h5() ? '' : ids.device_id,
-    iid: h5() ? ids.iid : '',
-    fp: '',
-    repoId: '',
-    pageId: '',
+    app_name: dev.appName,
+    locale: 'zh_CN',
+    ch: dev.channel,
+    channel: dev.channel,
+    app_key: '',
+    iid: ids.iid,
+    vc: dev.versionName,
+    app_verison: dev.versionName,
+    did: ids.device_id,
+    region: 'cn',
+    use_native_report: '1',
+    use_jsb_request: '1',
+    verify_cancellable: '0',
+    orientation: '0',
+    resolution: '1272*2800',
+    sdk_version: '4.2.1.cn',
+    os_version: dev.osVersion,
+    device_brand: dev.deviceBrand,
+    device_model: dev.deviceType,
+    os_name: dev.os,
+    version_code: String(dev.manifestVersionCode),
+    version_name: dev.versionName,
+    device_type: dev.deviceType,
+    device_platform: dev.devicePlatform,
+    os_type: '0',
+    use_dialog_size_v2: '1',
+    verify_data: JSON.stringify(challenge.decision),
   }
-  // decision 内联，避免把几 KB 的 verify_data 塞进二维码地址
-  return `<!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>安全验证</title>
-<style>
- html,body{margin:0;height:100%;background:#f6f7f9;font:14px/1.5 -apple-system,"Segoe UI",Arial,sans-serif}
- #wrap{max-width:420px;margin:24px auto;background:#fff;border-radius:10px;padding:16px;box-shadow:0 2px 12px rgba(0,0,0,.08)}
- #hint{color:#666;margin:0 0 12px}
- #out{white-space:pre-wrap;word-break:break-all;color:#666;margin-top:12px;font-size:12px}
-</style></head>
-<body>
-<div id="wrap">
-  <p id="hint">加载中…</p>
-  <div id="captcha_container"></div>
-  <div id="out"></div>
-</div>
-<script>
-window.gfdatav1 = {env:'prod', ver:'1.0.0.1007'};
-window.bdCaptcha_slardar = function(){};
-window.collectEvent = function(){};
-</script>
-<script src="/captcha-sdk.js" crossorigin="anonymous"></script>
-<script>
-(function(){
-  var Q = ${esc(info)}, VD = ${esc(JSON.stringify(decision))};
-  var hint = document.getElementById('hint');
-  try {
-    var N = {aid: Q.aid, appName: Q.appName, lang: Q.lang,
-             fp: Q.fp || '', repoId: Q.repoId || '', pageId: Q.pageId || ''};
-    if (Q.did) N.did = Q.did;
-    if (Q.iid) N.iid = Q.iid;
-    var c = new window.bdCaptcha.CaptchaVerify({
-      info: N,
-      ele: 'captcha_container',
-      host: location.origin,
-      viewport: false,
-      hideCloseBtn: true,
-      theme: {},
-      env: {},
-      successCb: function(){ hint.textContent = '验证通过，请回到电脑继续'; },
-      closeCb: function(){},
-      feedbackSubmitCb: function(){},
-      log: function(){}
-    });
-    c.init();
-    c.render(VD);
-    // 环境指纹是异步采集的，加载后立刻拖会采不全 → 服务端判环境不可信
-    hint.textContent = '等“拼图”出现 2~3 秒再拖';
-  } catch (e) {
-    hint.textContent = '验证组件加载失败：' + e;
-  }
-})();
-</script>
-</body></html>`
+}
+
+/** 页面 queryObj 内联进 HTML；桥脚本必须排在 SDK 之前，否则 SDK 已按无桥分支初始化 */
+function markup (dev: Dev, ids: Ids, challenge: Challenge): string {
+  const q = pageQuery(dev, ids, challenge)
+  return readFileSync(join(RMC_DIR, RMC), 'utf8')
+    .replace('var queryObj = parseURL(window.location.search.slice(1));', () => `var queryObj = ${esc(q)};`)
+    .replace('<script onload="scriptOnload(this)"', () => `<script>${PAGE_BRIDGE}</script>\n<script onload="scriptOnload(this)"`)
+    .replace(/src="https:\/\/lf-rc1[^"]*\/captcha\.js"/, () => 'src="/captcha-sdk.js"')
 }
 
 function readBody (req: http.IncomingMessage): Promise<Buffer> {
@@ -252,44 +196,23 @@ function lanIp (): string {
 }
 
 /**
- * /captcha/* 的请求头。
- * 默认只发 bdturing 自身需要的头（真机 HAR 里 /captcha/* 也只带那一个公钥 cookie）。
- * DY_CAPTCHA=full 时改用 passport 会话票据头做单变量排查：api.ts 的注释断言缺票据会被判 5014，
- * 而 unidbg 抓包显示真机 /captcha/* 确实不带会话票据；两说矛盾，用实测裁决。
- * DY_CAPTCHA=plain 时连 App 签名头也不加：验证体是网页 SDK 采的，App 网关签名与它是否自洽需单变量实测。
+ * /captcha/* 的请求头：真机 HAR 里这类请求只带 bdturing 自己的公钥 cookie。
+ * 串入 passport 会话会暴露「同一 did 既像浏览器又持有 App 会话」，实测反而被判 5014。
  */
-/** 排查用：把真机抓到的 x-bdms-payload 塞进 verify 体，验证服务端是否强制要求这个原生环境上报字段 */
-function withBdms (body: Buffer): Buffer {
-  const file = process.env.DY_BDMS
-  if (!file) return body
-  try {
-    const j = JSON.parse(body.toString('utf8')) as Record<string, unknown>
-    j['x-bdms-payload'] = readFileSync(file, 'utf8').trim()
-    return Buffer.from(JSON.stringify(j))
-  } catch {
-    return body
-  }
-}
-
-async function sendCaptcha (target: string, method: 'GET' | 'POST', body: Buffer, type: string | undefined, dev: Dev, ids: Ids, auth: Auth, sign: boolean): Promise<Res> {
+async function sendCaptcha (target: string, method: 'GET' | 'POST', body: Buffer, type: string | undefined, dev: Dev, ids: Ids, sign: boolean): Promise<Res> {
   const u = new URL(target)
   if (!PROXY_ALLOW.test(u.hostname)) throw new Error(`拒绝代理: ${u.hostname}`)
-  const cm = process.env.DY_CAPTCHA
-  const full = cm === 'full'
-  const plain = cm === 'plain'
-  const headers: Array<[string, string]> = full
-    ? headOf(auth, dev, ids, 'n=1;t=0;s=-1;p=0', true)
-    : [
-        ['user-agent', ua(dev)],
-        ['x-ss-dp', String(dev.aid)],
-        ['cookie', CAPTCHA_COOKIE],
-      ]
+  const headers: Array<[string, string]> = [
+    ['user-agent', ua(dev)],
+    ['x-ss-dp', String(dev.aid)],
+    ['cookie', CAPTCHA_COOKIE],
+  ]
   headers.push(['x-vc-bdturing-sdk-version', '4.2.1.cn'])
   // 真机 /captcha/get 没有 body 也带 content-type
   headers.push(['content-type', type ?? 'application/json; charset=utf-8'])
-  if (sign && !plain) {
+  if (sign) {
     // 真机 /captcha/verify 带设备证书；缺它等于声明「有 App 会话却没有设备凭证」
-    if (ids.client_key && !full) headers.push(['x-bd-client-key', ids.client_key])
+    if (ids.client_key) headers.push(['x-bd-client-key', ids.client_key])
     try {
       const sig = soSign(target, body.length ? body : undefined, { deviceId: ids.device_id, installId: ids.iid })
       for (const [k, v] of Object.entries(sig)) headers.push([k, v])
@@ -300,22 +223,7 @@ async function sendCaptcha (target: string, method: 'GET' | 'POST', body: Buffer
   return request({ url: target, method, headers, body: body.length ? body : undefined })
 }
 
-/** H5 通道：决策 from=verify_center 时验证体本就是网页 SDK 采的，原样透传浏览器请求才自洽 */
-async function sendH5 (target: string, method: 'GET' | 'POST', body: Buffer, type: string | undefined, uaText: string): Promise<Res> {
-  const u = new URL(target)
-  if (!PROXY_ALLOW.test(u.hostname)) throw new Error(`拒绝代理: ${u.hostname}`)
-  const headers: Array<[string, string]> = [
-    ['user-agent', uaText],
-    ['accept', '*/*'],
-    ['accept-language', 'zh-CN,zh;q=0.9'],
-    ['x-vc-bdturing-sdk-version', '4.2.1.cn'],
-    ['cookie', CAPTCHA_COOKIE],
-    ['content-type', type ?? 'application/json; charset=utf-8'],
-  ]
-  return request({ url: target, method, headers, body: body.length ? body : undefined })
-}
-
-/** i18n 等非 get/verify 请求原样转发：它们由页面侧发起，补上真机静态头与会话票据才像 App 调用 */
+/** 非 /captcha/* 的 JSB 请求原样转发：补上真机静态头与会话票据才像 App 调用 */
 async function sendRaw (target: string, method: 'GET' | 'POST', body: Buffer, type: string | undefined, dev: Dev, auth: Auth): Promise<Res> {
   const u = new URL(target)
   if (!PROXY_ALLOW.test(u.hostname)) throw new Error(`拒绝代理: ${u.hostname}`)
@@ -350,6 +258,25 @@ async function terminalQr (url: string): Promise<void> {
   }
 }
 
+/** JSB network.request 的参数（Java 侧按 url/method/query/data 解析） */
+interface JsbReq {
+  url?: string
+  method?: string
+  query?: Record<string, unknown>
+  data?: unknown
+}
+
+/** 页面里的相对地址/验证域统一换成决策声明的 App 接入点，其余 query 原样保留 */
+function jsbTarget (raw: string, query: Record<string, unknown> | undefined, challenge: Challenge): string {
+  const u = new URL(raw, PAGE_HOST)
+  const q = new URLSearchParams(u.search)
+  for (const [k, v] of Object.entries(query ?? {})) {
+    if (v !== null && v !== undefined) q.set(k, String(v))
+  }
+  const base = new URL(appHost(challenge))
+  return `${base.origin}${u.pathname}?${q.toString()}`
+}
+
 /** 起本地验证服务；返回的 Slide 在 verify 返回 200 时 wait() 立即完成 */
 export async function serve (opts: SlideInput): Promise<Slide> {
   const { challenge, dev, ids, auth } = opts
@@ -358,6 +285,19 @@ export async function serve (opts: SlideInput): Promise<Slide> {
   let settle!: (ok: boolean) => void
   let settled = false
   let result: Result = 'timeout'
+  /** 自动过滑块正在换题重试期间，5014 只是当次拒绝，不能在这里提前结束 */
+  let auto = false
+  let getRes: GetRes | null = null
+  let verifyText = ''
+  /** 页面 JSB 请求的响应存在 Node 侧：SDK 走桥之后，浏览器里不再有 /captcha/* 的响应可监听 */
+  const net: Net = {
+    get: () => getRes,
+    verify: () => verifyText,
+    clear: () => {
+      getRes = null
+      verifyText = ''
+    },
+  }
   const verified = new Promise<boolean>(resolve => {
     settle = resolve
   })
@@ -374,51 +314,76 @@ export async function serve (opts: SlideInput): Promise<Slide> {
     settle(r === 'ok')
   }
 
-  const handle = async (raw: string, method: 'GET' | 'POST', body: Buffer, type: string | undefined, res: http.ServerResponse, meta: { ip: string; ua: string }): Promise<void> => {
-    hits.push(`${method} ${raw.slice(0, 200)}`)
+  /** JSB 的 network.request：页面把请求交给「原生」，这里就是那个原生 */
+  const forward = async (raw: string, method: 'GET' | 'POST', body: Buffer, type: string | undefined): Promise<Res> => {
     const path = new URL(raw).pathname
-    const isCaptcha = /\/captcha\/(get|verify)$/i.test(path)
+    const isCaptcha = /\/captcha\/(get|verify|i18n)$/i.test(path)
     const isVerify = /\/captcha\/verify$/i.test(path)
-    // DY_H5=1：保持网页通道原样；DY_CAPTCHA=host/raw 用于排查改写范围（默认按真机全量改写）
-    const h5Mode = h5()
-    const cm = process.env.DY_CAPTCHA
-    const mode = cm === 'host' || cm === 'raw' ? cm : 'app'
-    const target = isCaptcha && !h5Mode
-      ? mode === 'raw'
-        ? raw
-        : mode === 'host'
-          ? `${appHost(challenge)}${raw.replace(/^https?:\/\/[^/]+/i, '')}`
-          : rewrite(raw, dev, ids, challenge)
-      : raw
-    log.info(`${method} ${path} ip=${meta.ip} 通道=${h5Mode && isCaptcha ? 'h5' : mode} 头=${isCaptcha && !h5Mode ? (cm === 'full' ? 'full' : cm === 'plain' ? 'plain' : 'base') : '-'} ua=${meta.ua.slice(0, 120)}${body.length ? ` body=${body.length}B` : ''}`)
+    hits.push(`${method} ${raw.slice(0, 200)}`)
+    log.info(`${method} ${path}${body.length ? ` body=${body.length}B` : ''}`)
+    const out = isCaptcha
+      ? await sendCaptcha(raw, method, body, type, dev, ids, isVerify)
+      : await sendRaw(raw, method, body, type, dev, auth)
+    log.info(`${method} ${path} → ${out.status} logid=${out.headers['x-tt-logid'] ?? '-'} ${out.text.slice(0, 300)}`)
+    if (/\/captcha\/get$/i.test(path)) getRes = out.json as GetRes | null
+    if (!isVerify) return out
+    verifyText = out.text
+    const code = Number((out.json as { code?: number } | undefined)?.code ?? -1)
+    if (code === 200) {
+      finish('ok')
+      return out
+    }
+    // 5014 是设备/网络的「环境判定」，与答案对错、冷却时长都无关：继续拖只会继续 5014
+    if (out.text.includes('5014')) {
+      // 自动模式内部会换题重试（真机 HAR 第 73→93 条），这里结束会让第二题永远跑不到
+      if (auto) return out
+      log.warn('verify 5014（环境判定），需换网络后重试')
+      finish('cool')
+      return out
+    }
+    log.warn(`verify 未通过 code=${code}`)
+    return out
+  }
+
+  const jsb = async (raw: Buffer, res: http.ServerResponse): Promise<void> => {
+    let msg: { func?: string; params?: JsbReq }
     try {
-      const out = isCaptcha
-        ? h5Mode
-          ? await sendH5(target, method, body, type, meta.ua)
-          : await sendCaptcha(target, method, isVerify ? withBdms(body) : body, type, dev, ids, auth, isVerify)
-        : await sendRaw(target, method, body, type, dev, auth)
+      msg = JSON.parse(raw.toString('utf8')) as { func?: string; params?: JsbReq }
+    } catch {
+      res.writeHead(400, { 'content-type': 'application/json' })
+      res.end('{"code":400}')
+      return
+    }
+    const func = String(msg.func ?? '')
+    if (!/network\.request$/.test(func)) {
+      // dialogSize/getTouch/getSensor 等由原生处理的调用，Node 侧没有等价动作，回空对象即可
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+      res.end('{}')
+      return
+    }
+    const p = msg.params ?? {}
+    const url = String(p.url ?? '')
+    if (!url) {
+      res.writeHead(400, { 'content-type': 'application/json' })
+      res.end('{"code":400}')
+      return
+    }
+    const method = String(p.method ?? 'get').toUpperCase() === 'POST' ? 'POST' : 'GET'
+    const target = jsbTarget(url, p.query, challenge)
+    const data = p.data
+    const body = data === undefined || data === null || data === ''
+      ? Buffer.alloc(0)
+      : Buffer.from(typeof data === 'string' ? data : JSON.stringify(data))
+    try {
+      const out = await forward(target, method, body, undefined)
       res.writeHead(200, {
         'content-type': out.headers['content-type'] ?? 'application/json; charset=utf-8',
         'cache-control': 'no-store',
         'access-control-allow-origin': '*',
       })
       res.end(out.body)
-      log.info(`${method} ${path} → ${out.status} logid=${out.headers['x-tt-logid'] ?? '-'} ${out.text.slice(0, 300)}`)
-      if (!isVerify) return
-      const code = Number((out.json as { code?: number } | undefined)?.code ?? -1)
-      if (code === 200) {
-        finish('ok')
-        return
-      }
-      // 5014 是设备/网络的「环境判定」，与答案对错、冷却时长都无关：继续拖只会继续 5014
-      if (out.text.includes('5014')) {
-        log.warn('verify 5014（环境判定），需换网络后重试')
-        finish('cool')
-        return
-      }
-      log.warn(`verify 未通过 code=${code}`)
     } catch (e) {
-      log.warn(`${method} ${path} 失败：${String(e)}`)
+      log.warn(`${method} ${new URL(target).pathname} 失败：${String(e)}`)
       res.writeHead(502, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ code: 502, message: String(e) }))
     }
@@ -429,29 +394,23 @@ export async function serve (opts: SlideInput): Promise<Slide> {
     const method = (req.method ?? 'GET').toUpperCase() === 'POST' ? 'POST' : 'GET'
     const ip = String(req.headers['x-forwarded-for'] ?? req.socket.remoteAddress ?? '-')
     const uaText = String(req.headers['user-agent'] ?? '-')
-    if (method === 'GET' && (u.pathname === '/' || u.pathname === '/slide')) {
-      // 决策由页面内联后 render() 交给 SDK，地址栏不塞参数：参考实现唯一成功过的配置就是这样，
-      // 地址栏带参会让 SDK 的 get 使用决策里的旧上下文，与它随后下发的挑战错位
+    if (method === 'GET' && (u.pathname === '/' || u.pathname === '/slide') && RMC_DIR) {
       log.info(`打开验证页 ip=${ip} ua=${uaText.slice(0, 160)}`)
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' })
-      res.end(page(challenge.decision, dev, ids))
+      res.end(markup(dev, ids, challenge))
       return
     }
-    if (method === 'GET' && u.pathname === '/captcha-sdk.js' && SDK_FILE) {
-      const body = readFileSync(SDK_FILE)
-      res.writeHead(200, { 'content-type': 'application/javascript; charset=utf-8', 'content-length': String(body.length), 'cache-control': 'no-store' })
+    // 两个 CDN 资源改由本地发：离线也能用，且脚本路径决定 wasm 的相对地址
+    if (method === 'GET' && RMC_DIR && (u.pathname === '/captcha-sdk.js' || u.pathname.endsWith('/index.wasm'))) {
+      const isWasm = u.pathname.endsWith('/index.wasm')
+      const body = readFileSync(join(RMC_DIR, isWasm ? WASM : SDK))
+      const type = isWasm ? 'application/wasm' : 'application/javascript; charset=utf-8'
+      res.writeHead(200, { 'content-type': type, 'content-length': String(body.length), 'cache-control': 'no-store' })
       res.end(body)
       return
     }
-    if (u.pathname.startsWith('/captcha/')) {
-      const body = await readBody(req)
-      // 排查用：落一次 verify 的 URL 与 body，确认页面侧上报的环境是否仍是桌面形态
-      if (process.env.DY_DUMP_GAP && method === 'POST') {
-        const dir = process.env.DY_DUMP_GAP === '1' ? join(os.tmpdir(), 'dy-gap') : process.env.DY_DUMP_GAP
-        mkdirSync(dir, { recursive: true })
-        writeFileSync(join(dir, 'verify-body.txt'), `${decodeURIComponent(req.url ?? '')}\n\n${body.toString('utf8')}`)
-      }
-      await handle(`${PAGE_HOST}${req.url ?? ''}`, method, body, req.headers['content-type'], res, { ip, ua: uaText })
+    if (u.pathname === '/jsb') {
+      await jsb(await readBody(req), res)
       return
     }
     // SDK 埋点收下即丢：转发会污染设备指纹
@@ -483,12 +442,20 @@ export async function serve (opts: SlideInput): Promise<Slide> {
   void terminalQr(url)
   // 页面环境必须伪装成 decision 声明的真机，否则 /captcha/get 直接 5014；
   // 自动方案失败不影响扫码手动拖，两边谁先过都算数
-  log.info('已开始自动过滑块（本机 Edge/Chrome），失败仍可手机扫码手动拖')
-  void solve({ url: `http://127.0.0.1:${port}/slide`, dev, done: () => settled })
-    .then(step => {
-      if (step) finish(step)
-    })
-    .catch(e => log.warn(`自动过滑块异常: ${String(e).slice(0, 160)}`))
+  if (process.env.DY_AUTO === '0') {
+    log.info('DY_AUTO=0：跳过自动过滑块，等待手机打开验证页手动拖')
+  } else {
+    log.info('已开始自动过滑块（本机 Edge/Chrome），失败仍可手机扫码手动拖')
+    auto = true
+    void solve({ url: `http://127.0.0.1:${port}/slide`, dev, net, done: () => settled })
+      .then(step => {
+        if (step) finish(step)
+      })
+      .catch(e => log.warn(`自动过滑块异常: ${String(e).slice(0, 160)}`))
+      .finally(() => {
+        auto = false
+      })
+  }
 
   return {
     url,

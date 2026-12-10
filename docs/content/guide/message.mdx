@@ -1,6 +1,9 @@
-import { Note, Warn } from '@/components/mdx/callout'
+---
+title: 消息与事件
+description: 内容类型、发送与事件分发
+---
 
-# 消息与事件
+import { Note, Warn } from '@/components/mdx/callout'
 
 `Bot` 启动后，入站消息通过长连接推送，出站消息走统一的 HTTP 通道。收与发共用同一套消息结构，用 `type` 判别类型。
 

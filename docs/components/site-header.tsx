@@ -4,8 +4,6 @@ import Link from 'next/link'
 import { usePathname } from 'next/navigation'
 import { Chip } from '@heroui/react'
 import { Logo } from './logo'
-import { MobileNav } from './mobile-nav'
-import { Search } from './search'
 import { ThemeToggle } from './theme-toggle'
 
 const links = [
@@ -44,8 +42,13 @@ export function SiteHeader () {
           })}
         </nav>
         <div className="ml-auto flex items-center gap-1.5">
-          <div className="hidden items-center gap-1.5 md:flex">
-            <Search />
+          <Link
+            href="/docs/guide"
+            className="rounded-lg px-3 py-1.5 text-sm text-neutral-600 transition-colors hover:text-neutral-900 md:hidden dark:text-neutral-400 dark:hover:text-white"
+          >
+            文档
+          </Link>
+          <div className="flex items-center gap-1.5">
             <ThemeToggle />
             <a
               href="https://github.com/CialloJS/douyin.ts"
@@ -59,7 +62,6 @@ export function SiteHeader () {
               </svg>
             </a>
           </div>
-          <MobileNav />
         </div>
       </div>
     </header>

@@ -2,11 +2,13 @@
 import { createLog } from '../session/log.js'
 import { Recv } from './recv.js'
 import type { ImEventMap, Log } from '../types.js'
-import { DEV } from './conf.js'
+import { DEV, QR_DEV } from './conf.js'
+import { msReport, statsCollect } from './mssdk.js'
 import { fill } from './ids.js'
 import { Auth } from './auth.js'
 import { Login } from './login.js'
 import { device as reg, activate } from './device.js'
+import { emulate } from './behavior.js'
 import { Im, type Call, type ImRes } from './im.js'
 import { eeEntry, type EeEntry } from './ee.js'
 import { read, type Challenge } from './captcha.js'
@@ -26,8 +28,8 @@ import { Media } from './media.js'
 import { Send } from './send.js'
 import type { AppOpts, Dev, Ids, LoginData, VerifyWay, CaptchaCredential } from './types.js'
 
-/** 扫码轮询间隔：与真机一致 2s，过快会被服务端按 2156/7「系统繁忙」限流 */
-const QR_POLL = 2000
+/** 扫码轮询间隔：真机 5s；2s 会撞频控（7「系统繁忙」），且确认时刻的频控会烧掉整张码 */
+const QR_POLL = 5000
 /** 上行短信轮询：等用户发短信 */
 const UP_POLL = 2000
 const UP_TRIES = 30
@@ -55,6 +57,8 @@ export interface VerifyOpts {
   onMfa?: (m: MfaAsk) => string | Promise<string>
   /** 二次验证方式选择：返回 verify_way 或下标；未提供时按内置优先级自动选 */
   onWay?: (ways: VerifyWay[]) => string | number | Promise<string | number>
+  /** 人脸验证：交出网页地址与本次验证票据，浏览器里用摄像头完成后再返回 */
+  onFace?: (f: { url: string; ticket?: string }) => void | Promise<void>
   /** MFA 扫码图 */
   onQr?: (qr: { url: string; base64?: string }) => void | Promise<void>
   /** 扫码状态变化：status + error_code */
@@ -132,11 +136,21 @@ export class App {
     if (!opts.force && this.ids.device_id) {
       // 复用身份也要重新激活：激活按启动会话生效，未激活的设备会在扫码确认阶段被判 7
       if (!(await activate(this.ids, { host: opts.host }))) this.log.warn('设备激活失败，继续使用原设备')
+      // 真机每次冷启动都重报 log_settings/app_log/login_guiding：服务端按启动窗口评价设备活跃度
+      await emulate(this.ids).catch(() => undefined)
+      // mssdk 画像包同属冷启动时序，复用身份也不能缺
+      await msReport(this.ids)
+      await statsCollect(this.ids)
       this.log.info('设备已激活')
       return this.ids
     }
     // force 视为重新装机：旧 cookie 与新设备必然串号，必须一起丢弃
-    if (opts.force) this.auth.reset()
+    if (opts.force) {
+      this.auth.reset()
+      // 只有真正新装机（还没有 device_id）才重置装机时间；已有 device_id 时注册体会回传固定身份，
+      // 重置装机时间反而与既有设备矛盾，被判伪造设备
+      if (!this.ids.device_id) this.ids.first_install = Math.floor(Date.now() / 1000)
+    }
     Object.assign(this.ids, fill({ first_install: this.ids.first_install }))
     const next = await reg(this.ids, { host: opts.host })
     Object.assign(this.ids, next)
@@ -148,8 +162,11 @@ export class App {
   /** 仅发送验证码；1105 时返回 captcha 交给调用方处理 */
   async code (mobile: string, cred: CaptchaCredential = {}): Promise<CodeRes> {
     const f = this.begin(mobile)
+    // 真机 send_code 的前一步固定是 dtrait/sinr：badger 活跃证据先落地，发码才不被判高风险
+    await f.signal()
     const data = await f.sendCode(cred)
-    return { sent: Number(data.error_code) === 0, data, captcha: read(f.last) }
+    // 成功响应不带 error_code（只有失败才有），按缺省即成功处理
+    return { sent: data.error_code === undefined || Number(data.error_code) === 0, data, captcha: read(f.last) }
   }
 
   /** 为当前 1105 挑战起本地验证页；手机扫码拖动通过后 wait() 完成，再回填票据重发 */
@@ -163,7 +180,7 @@ export class App {
   async sms (opts: SmsOpts): Promise<LoginRes> {
     const f = this.begin(opts.mobile)
     const sent = await this.retry(c => f.sendCode(c), opts, 'tt_send_sms_login')
-    if (Number(sent.error_code) !== 0) return this.res(sent)
+    if (sent.error_code !== undefined && Number(sent.error_code) !== 0) return this.res(sent)
     // 发码成功后再询问：日志中先出现 send_code 请求，而不是等输入完才发
     const code = opts.code ?? (opts.onCode ? await opts.onCode() : '')
     if (!code) return this.res(sent)
@@ -180,12 +197,11 @@ export class App {
   /** 扫码登录（含二次验证：验证完成后重放 check_qrconnect） */
   async qr (opts: VerifyOpts = {}): Promise<LoginRes> {
     let data: LoginData = {}
-    let auth = new Auth()
-    // 二维码是独立会话：过期就换一张，避免复用上一张码的 cookie/token 被服务端拒绝
+    // 扫码全程复用同一会话：官方抓包换码时只重新 get_qrcode，不重建 jar/证书；
+    // 重建会让换码后的轮询被服务端直接判 7
+    const auth = new Auth(this.ids.cookie)
     for (let round = 0; round < 3; round++) {
-      // 用独立 jar，扫码失败时主会话里已登录的 ck 不受影响
-      auth = new Auth()
-      const f = this.begin('', auth)
+      const f = this.begin('', auth, QR_DEV, QR_DEV.romVersion)
       const code = await f.qrGetCode()
       const index = String(code.qrcode_index_url ?? '')
       const raw = String(code.qrcode ?? '')
@@ -197,13 +213,17 @@ export class App {
 
       const token = String(code.token ?? '')
       if (!token) return this.res(code)
+      // 官方客户端取码后立刻上报 badger 信号；缺这一步确认时只有证书没有活跃证据
+      await f.signal()
       data = code
       let last = ''
       let refresh = false
+      let frequent = 0
       const expire = Number(code.expire_time ?? 0) * 1000
       for (let i = 0; i < 120; i++) {
         await sleep(QR_POLL)
-        if (expire && Date.now() > expire - 5_000) {
+        // 频控重试期间不能因为临近过期换码，否则用户已确认的旧码会被丢
+        if (frequent === 0 && expire && Date.now() > expire - 5_000) {
           refresh = true
           break
         }
@@ -216,7 +236,14 @@ export class App {
           await opts.onStatus?.(st, ec)
         }
         if (ec === 2046) break
-        // 7/2156 是服务端对整张码的拒绝，同一 token 继续轮询只会一直是 7
+        // 7 是服务端频控（响应明确提示稍后再试）：按 web 链路逐次加大退避有限重试，直接判死会丢掉已确认的登录
+        if (ec === 7) {
+          if (frequent >= 3) return this.res(data)
+          frequent += 1
+          await sleep(5_000 * frequent)
+          continue
+        }
+        // 2156 等其余错误是服务端对整张码的拒绝，继续轮询同一 token 没有意义
         if (ec > 0) return this.res(data)
         if (st === 'confirmed') break
         if (st === 'expired' || st === 'canceled') return this.res(data)
@@ -1075,8 +1102,8 @@ export class App {
     return this.flow
   }
 
-  private begin (mobile: string, auth: Auth = this.auth): Login {
-    this.flow = new Login({ auth, dev: this.dev, ids: this.ids, mobile })
+  private begin (mobile: string, auth: Auth = this.auth, dev: Dev = this.dev, os?: string): Login {
+    this.flow = new Login({ auth, dev, ids: this.ids, mobile, os })
     this.agent = undefined
     return this.flow
   }
@@ -1118,7 +1145,11 @@ export class App {
         this.log.warn(`本地验证页启动失败：${String(e)}`)
         return data
       }
-      if (await page.wait()) return call({ verifyTicket: ch.verifyTicket })
+      if (await page.wait()) {
+        const out = await call({ verifyTicket: ch.verifyTicket })
+        this.log.info(`重发返回 ${String(this.login.last?.text).slice(0, 300)}`)
+        return out
+      }
       const why = page.result()
       if (why === 'timeout' || why === 'closed') return data
       if (why === 'cool') {
@@ -1136,7 +1167,7 @@ export class App {
   private async finish (first: LoginData, opts: VerifyOpts): Promise<LoginRes> {
     let data = first
     for (let round = 0; round < 3 && Number(data.error_code) === 2046; round++) {
-      if (!opts.onMfa && !opts.onQr && !opts.password) return this.res(data)
+      if (!opts.onMfa && !opts.onQr && !opts.password && !opts.onFace) return this.res(data)
       const next = await this.verifyOnce(data, opts)
       if (!next) return this.res(data)
       data = await this.login.replayLogin()
@@ -1194,7 +1225,19 @@ export class App {
       await this.login.accountVerify(pwd)
       return true
     }
-    // 人脸/钱包/邮箱类只能在 App 或钱包容器内完成，按短信接口硬发只会得到环境异常
+    // 人脸活体在 heshen 网页里用摄像头完成；结果由 std_verify_token 关联，重放时补 verify_way 即可
+    if (name.includes('face')) {
+      const url = this.faceUrl(data)
+      if (!url || !opts.onFace) {
+        this.log.warn(`人脸验证缺少网页地址或 onFace 回调：${name}`)
+        return false
+      }
+      this.login.auth.verifiedWay = name
+      // auth_ticket 是 service 端比对活体结果的唯一关联键，必须随地址一起给出
+      await opts.onFace({ url, ticket: String(way.auth_ticket ?? '') })
+      return true
+    }
+    // 钱包/邮箱类只能在 App 或钱包容器内完成，按短信接口硬发只会得到环境异常
     if (name && !name.includes('sms')) {
       this.log.warn(`该二次验证方式需在抖音 App 内完成：${name}`)
       return false
@@ -1212,6 +1255,47 @@ export class App {
       return true
     }
     return false
+  }
+
+  /** 2046 下发的 url 只带验证参数；浏览器里缺 App 全局参数，页面取不到设备信息，按真机 webview 补齐 */
+  private faceUrl (data: LoginData): string {
+    const raw = String(data.url ?? '')
+    if (!raw) return ''
+    const u = new URL(raw)
+    const q = u.searchParams
+    const list: Array<[string, string | number | undefined]> = [
+      ['append_common_params', 1],
+      ['append_global_props', 'screenWidth,statusBarHeight'],
+      ['bdhm_bid', 'ucenter_web'],
+      ['bdhm_pid', 'heshen'],
+      ['block_back_press', 1],
+      ['container_bg_color', '#f8f8f8'],
+      ['disable_bounce', 1],
+      ['hide_nav_bar', 1],
+      ['loader_name', 'forest'],
+      ['loading_bg_color', '#f8f8f8'],
+      ['should_full_screen', 1],
+      ['status_font_mode', 1],
+      ['afid', 1],
+      ['disable_auto_expose', 1],
+      ['pad_ratio', '0.4736842215061188'],
+      ['klink_egdi', this.ids.klink_egdi],
+      ['aid', this.dev.aid],
+      ['app_name', this.dev.appName],
+      ['version_code', this.dev.versionCode],
+      ['version_name', this.dev.versionName],
+      ['device_platform', this.dev.devicePlatform],
+      ['os', this.dev.os],
+      ['os_version', this.dev.osVersion],
+      ['channel', this.dev.channel],
+      ['ac', this.dev.ac],
+      ['device_type', this.dev.deviceType],
+      ['device_brand', this.dev.deviceBrand],
+      ['resolution', this.dev.resolution],
+      ['dpi', this.dev.dpi],
+    ]
+    for (const [k, v] of list) if (v !== undefined && v !== '' && !q.has(k)) q.set(k, String(v))
+    return u.toString()
   }
 
   /** 选验证方式：交给调用方交互选择，缺省按内置优先级兜底 */

@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Browser, BrowserContext, Page } from 'playwright-core'
 import { createLog } from '../session/log.js'
+import { ua } from './conf.js'
 import type { Dev } from './types.js'
 
 const log = createLog({ tag: 'auto' })
@@ -14,23 +15,27 @@ export interface AutoInput {
   dev: Dev
   /** 服务端已通过/超时/关闭时尽快退出 */
   done: () => boolean
+  /** SDK 走 JSB 桥后请求不再经过页面，题目与 verify 结果只能从转发方取 */
+  net?: Net
+}
+
+export interface GetRes {
+  code?: number
+  message?: string
+  data?: { question?: Question }
+}
+
+export interface Net {
+  get(): GetRes | null
+  verify(): string
+  /** 换题时清掉上一题的题目与 old verify，避免把静默 verify 当成拖动结果 */
+  clear(): void
 }
 
 interface Question {
   url1?: string
   url2?: string
   tip_y?: number
-}
-
-interface GetRes {
-  code?: number
-  message?: string
-  data?: { question?: Question }
-}
-
-interface State {
-  get: GetRes | null
-  verify: string
 }
 
 interface Geo {
@@ -130,6 +135,24 @@ const PAYLOAD_HOOK = `globalThis.__SJ = []; (() => {
   };
 })();`
 
+/** 排查用：桌面 Chromium 的 WebGL 直接暴露桌面 GPU，SDK 采到会判非移动环境 */
+const GPU_HOOK = `(() => {
+  const V = 37446, U = 37445;
+  const one = (proto) => {
+    if (!proto) return;
+    const orig = proto.getParameter;
+    const fn = function (k) {
+      if (k === V) return 'Adreno (TM) 730';
+      if (k === U) return 'Qualcomm';
+      return orig.call(this, k);
+    };
+    fn.toString = () => orig.toString();
+    proto.getParameter = fn;
+  };
+  one(globalThis.WebGLRenderingContext && WebGLRenderingContext.prototype);
+  one(globalThis.WebGL2RenderingContext && WebGL2RenderingContext.prototype);
+})();`
+
 function dumpDir (): string {
   const d = process.env.DY_DUMP_GAP
   return d && d !== '1' ? d : join(tmpdir(), 'dy-gap')
@@ -169,9 +192,9 @@ function viewport (dev: Dev): { width: number; height: number; dpr: number } {
   }
 }
 
-/** 必须是带 wv 的 Android WebView 形态：无 wv 的普通手机/桌面浏览器一律被 bdturing 判 5014 */
+/** 必须与 App WebView 的 UA 完全一致：SDK 靠它判断「在抖音端内」，否则不会走 JSB 桥 */
 function webViewUa (dev: Dev): string {
-  return `Mozilla/5.0 (Linux; Android ${dev.osVersion}; ${dev.deviceType} Build/${dev.build}; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/120.0.0.0 Mobile Safari/537.36`
+  return ua(dev)
 }
 
 async function launch (pw: typeof import('playwright-core'), dev: Dev): Promise<Browser | null> {
@@ -752,7 +775,7 @@ interface Cdp {
   send(method: string, params?: Record<string, unknown>): Promise<unknown>
 }
 
-async function drag (cdp: Cdp, g: Geo, dx: number, state: State): Promise<void> {
+async function drag (cdp: Cdp, g: Geo, dx: number, net?: Net): Promise<void> {
   // 手机上不存在 hover：看到滑块后手指直接按住，中间的停顿就是人的反应时间。
   // 必须用触摸事件：UA/视口都声明 Android，mouse 事件会让 bdturing 判成模拟（5014）。
   await sleep(300 + Math.random() * 400)
@@ -774,11 +797,12 @@ async function drag (cdp: Cdp, g: Geo, dx: number, state: State): Promise<void> 
   await sleep(160 + Math.random() * 220)
   // render(decision) 会先做一次只有环境、没有轨迹的静默 verify，它会先返回 5014；
   // 不清掉旧结果，下面等到的就是它，真实拖动那一发会被误判
-  state.verify = ''
+  net?.clear()
   await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
 }
 
-async function attempt (ctx: BrowserContext, cdp: Cdp, page: Page, input: AutoInput, state: State): Promise<Step> {
+async function attempt (ctx: BrowserContext, cdp: Cdp, page: Page, input: AutoInput): Promise<Step> {
+  const net = input.net
   // 后台窗口的鼠标事件在某些环境里不带真实焦点，SDK 行为采集会缺字段
   await page.bringToFront().catch(() => undefined)
   const hasBtn = await waitFor(async () => (await page.locator('.captcha-slider-btn').count()) > 0, 30000)
@@ -786,13 +810,13 @@ async function attempt (ctx: BrowserContext, cdp: Cdp, page: Page, input: AutoIn
     log.warn('等不到滑块按钮')
     return 'fail'
   }
-  const hasImg = await waitFor(() => !!state.get?.data?.question?.url1, 20000)
+  const hasImg = await waitFor(() => !!net?.get()?.data?.question?.url1, 20000)
   if (!hasImg) {
     // 没有题目基本是 /captcha/get 被环境/频控拦下，密集重试只会更糟
-    log.warn(`没拿到题目图片: ${state.get ? JSON.stringify(state.get).slice(0, 200) : '(无 get 响应)'}`)
-    return state.get ? 'cool' : 'fail'
+    log.warn(`没拿到题目图片: ${net?.get() ? JSON.stringify(net?.get()).slice(0, 200) : '(无 get 响应)'}`)
+    return net?.get() ? 'cool' : 'fail'
   }
-  const q = state.get?.data?.question
+  const q = net?.get()?.data?.question
   if (!q) return 'fail'
 
   // SDK 异步采集环境指纹，立刻拖会采不全；成功样本是 get 后约 3s 才拖动
@@ -826,16 +850,17 @@ async function attempt (ctx: BrowserContext, cdp: Cdp, page: Page, input: AutoIn
     return 'fail'
   }
 
-  await drag(cdp, live, dx, state)
-  const got = await waitFor(() => input.done() || !!state.verify, 20000)
+  await drag(cdp, live, dx, net)
+  const got = await waitFor(() => input.done() || !!net?.verify(), 20000)
   if (input.done()) return 'ok'
   if (!got) {
     log.warn('拖动后 20 秒没等到 verify 响应')
     return 'fail'
   }
+  const text = net?.verify() ?? ''
   let code = 0
   try {
-    code = Number((JSON.parse(state.verify) as { code?: number }).code ?? 0)
+    code = Number((JSON.parse(text) as { code?: number }).code ?? 0)
   } catch {
     // 非 JSON 响应
   }
@@ -843,7 +868,12 @@ async function attempt (ctx: BrowserContext, cdp: Cdp, page: Page, input: AutoIn
     log.info('verify 返回 200，验证通过')
     return 'ok'
   }
-  if (state.verify.includes('5014')) return 'cool'
+  // 真机 HAR：5014 首题必拒、同一 detail 换题再验即通过（第 73→83→93 条），
+  // 「操作过快」和「网络环境较差」都只是当次拒绝文案，不能当终止条件
+  if (text.includes('5014')) {
+    log.warn(`verify 5014，换题重试: ${text.slice(0, 120)}`)
+    return 'fail'
+  }
   log.warn(`verify 未通过 code=${code}`)
   return 'fail'
 }
@@ -908,27 +938,23 @@ export async function solve (input: AutoInput): Promise<Step | null> {
   })
   // tsx/esbuild 的 keepNames 会往 evaluate 函数体注入 __name，浏览器里没有这个 helper
   await page.addInitScript({ content: 'globalThis.__name = globalThis.__name || ((f) => f);' })
+  // 不要用 JS 覆写 navigator/原型来伪装指纹：SDK 会遍历所有方法比对 toString 是否 [native code]，
+  // 任何被改写的函数都会作为「注入」上报，比原始桌面特征更容易被判环境异常
   // hasTouch 默认只报 1 点，真机 WebView 是 5；用 CDP 真实模拟，页面里不要再 defineProperty 覆盖
   await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 })
+  // 桌面 Chromium 报 16 线程，声明机型 PLC110 是 8 核；核数是 SDK 必采的环境项，对不上按非手机判
+  await cdp.send('Emulation.setHardwareConcurrencyOverride', { hardwareConcurrency: 8 })
   if (process.env.DY_PAYLOAD === '1') await page.addInitScript({ content: PAYLOAD_HOOK })
-  const state: State = { get: null, verify: '' }
-  // get 的题目与 verify 的响应是判断「有没有题、过没过」的唯一来源
-  page.on('response', resp => {
-    const u = resp.url()
-    if (u.includes('/captcha/get')) {
-      resp.json().then((v: unknown) => { state.get = v as GetRes }).catch(() => undefined)
-    } else if (u.includes('/captcha/verify')) {
-      resp.text().then(t => { state.verify = t }).catch(() => undefined)
-    }
-  })
+  if (process.env.DY_GPU === '1') await page.addInitScript({ content: GPU_HOOK })
   try {
-    // 同一决策内最多换几道题：真机 500 后重新 get 新题，第二次即通过
-    const ROUNDS = 3
+    // 同一决策内最多换几道题：真机 5014 后重新 get 新题，第二道即通过；首道必拒是常态，故留足次数
+    const ROUNDS = Number(process.env.DY_ROUNDS) || 4
     let step: Step = 'fail'
     for (let round = 1; round <= ROUNDS; round++) {
+      // 首题被拒后立刻再提交会叠加频控，退避一段再换题
+      if (round > 1) await sleep(4000 + Math.random() * 4000)
       // 上一轮的题目/结果不能复用，否则会把旧题当成新题拖
-      state.get = null
-      state.verify = ''
+      input.net?.clear()
       log.info(`打开验证页（第 ${round} 题）`)
       await page.goto(input.url, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(e => {
         log.warn(`打开验证页失败: ${String(e).slice(0, 120)}`)
@@ -945,7 +971,7 @@ export async function solve (input: AutoInput): Promise<Step | null> {
         }).catch(() => '-')
         log.info(`页面环境 ${env}`)
       }
-      step = await attempt(ctx, cdp, page, input, state)
+      step = await attempt(ctx, cdp, page, input)
       if (process.env.DY_PAYLOAD === '1') await dumpPayload(page)
       if (step === 'ok' || step === 'cool' || input.done()) break
       if (round < ROUNDS) log.info(`第 ${round} 题未通过，同一决策重新取题`)

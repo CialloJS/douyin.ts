@@ -1,6 +1,9 @@
-import { Note } from '@/components/mdx/callout'
+---
+title: App 接口
+description: App 原生协议方法目录
+---
 
-# App 接口
+import { Note } from '@/components/mdx/callout'
 
 App 通道的方法都挂在 `app` 上，命名沿用「域 + 动作」的短动词形式。除登录相关方法外，返回值统一是服务端原始结构（`Record<string, unknown>`），字段与 Android 客户端一致。
 

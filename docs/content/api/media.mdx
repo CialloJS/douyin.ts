@@ -1,6 +1,9 @@
-import { Note, Warn } from '@/components/mdx/callout'
+---
+title: media
+description: 图片、视频、文件与视频地址
+---
 
-# media
+import { Note, Warn } from '@/components/mdx/callout'
 
 媒体上传与解析，入口为 `bot.media.*`。所有媒体入参都是 `MediaInput`（`Uint8Array` / `ArrayBuffer` / 本地路径 / URL / base64 串），SDK 只解析、不判断来源；解析失败为 `err({ input })`。
 

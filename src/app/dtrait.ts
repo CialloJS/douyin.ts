@@ -2,12 +2,14 @@
 import { constants, createPublicKey, publicEncrypt } from 'node:crypto'
 import { join } from 'node:path'
 import { assetDir } from '../asset.js'
+import { DEV } from './conf.js'
+import { buildOf } from './so/build.js'
 import { SoSigner } from './so/signer.js'
 import { mmap } from './nlog.js'
 import type { Ids } from './types.js'
 
 /** 登录场景号（BadgerDtraitReporter 里 passport 走的 scene） */
-const SCENE = 17
+export const SCENE = 17
 
 export interface Dtrait {
   /** x-tt-device-dtrait：<pk1_version>_Base64(RSA(mmap_秒)) */
@@ -103,6 +105,7 @@ class Badger {
       cold: { soPath: join(dir, 'libbdbadger.so'), libDir: join(dir, 'lib64'), deviceId: did, installId: '' },
       url: '',
       ts: 0,
+      fields: buildOf(DEV),
     })
     this.so.coldStart()
     this.bridge = this.so.makeHandle({ kind: 'object', val: 'bridge' })
@@ -113,15 +116,14 @@ class Badger {
     this.call(1519260272, str(''))
   }
 
-  /** 生成一份与当前设备绑定的登录场景报告；失败时降级为空（a0_ 才是必需证据） */
-  report (): string {
+  /** 生成一份与当前设备绑定的场景报告；ms 必须与同一请求的 signal 一致 */
+  report (scene: number, ms: number): string {
     try {
-      const ts = Date.now()
       const key = String(m2(Buffer.from(this.did, 'utf8')))
-      const ch = this.call(770215073, bytes(Buffer.from(key + ts, 'utf8')))
+      const ch = this.call(770215073, bytes(Buffer.from(key + ms, 'utf8')))
       const challenge = String(Number(ch[2]?.v ?? 0) >>> 0)
       this.call(224529259, str(this.did))
-      const nodes = this.call(938517046, [...str(challenge), ...int(SCENE)])
+      const nodes = this.call(938517046, [...str(challenge), ...int(scene)])
       const payload = nodes[4]?.v
       return typeof payload === 'string' ? payload : ''
     } catch {
@@ -148,24 +150,49 @@ function pubKey (b64: string) {
   return createPublicKey({ key: Buffer.from(body, 'base64'), format: 'der', type: 'pkcs1' })
 }
 
-/** a0_：RSA/ECB/PKCS1(mmap + "_" + 秒)，前缀取服务端下发的 dtrait_pk1_version */
-function proof (ids: Ids, ms: number): string {
+/**
+ * a0_：RSA/ECB/PKCS1(mmap + "_" + 8 字节大端秒)，前缀取服务端下发的 dtrait_pk1_version。
+ * 真机会话内复用同一份（实测轮询 20 轮只在约 100s 后换一次），每请求重算会让
+ * 同一条链路上的设备证据彼此对不上，风控据此判设备异常（error 7）
+ */
+export function proof (ids: Ids, ms: number): string {
   if (!ids.dtrait_pk1) return ''
+  const key = `${ids.device_id}:${ids.dtrait_pk1_version}:${ids.dtrait_version}`
+  const hit = proofs.get(key)
+  if (hit && ms - hit.at < PROOF_TTL) return hit.v
   const raw = mmap(ids.device_id, ids.dtrait_version ?? 0, 'device_register')
-  const plain = Buffer.concat([Buffer.from(raw), Buffer.from(`_${Math.floor(ms / 1000)}`)])
+  const tail = Buffer.alloc(9)
+  tail.write('_', 0, 'utf8')
+  tail.writeBigInt64BE(BigInt(Math.floor(ms / 1000)), 1)
+  const plain = Buffer.concat([Buffer.from(raw), tail])
   const enc = publicEncrypt({ key: pubKey(ids.dtrait_pk1), padding: constants.RSA_PKCS1_PADDING }, plain)
-  return `${ids.dtrait_pk1_version || 'a0'}_${enc.toString('base64')}`
+  const out = `${ids.dtrait_pk1_version || 'a0'}_${enc.toString('base64')}`
+  proofs.set(key, { v: out, at: ms })
+  return out
 }
 
-/** 真机同一设备一小时内复用同一份报告，这里按进程缓存；a0_ 每次请求现算，时间戳才新鲜 */
-const reports = new Map<string, string>()
+/** dtrait 刷新周期：真机约 100s 换一次，留出余量 */
+const PROOF_TTL = 120_000
+
+const proofs = new Map<string, { v: string; at: number }>()
+const engines = new Map<string, Badger>()
+
+/** badger 报告必须每请求现算：真机轮询每轮的 x-bb-data 都不同，固定值等于重放 */
+export function bar (ids: Ids, scene: number, ms = Date.now()): string {
+  if (!ids.device_id) return ''
+  try {
+    let so = engines.get(ids.device_id)
+    if (!so) {
+      so = new Badger(ids.device_id)
+      engines.set(ids.device_id, so)
+    }
+    return so.report(scene, ms)
+  } catch {
+    return ''
+  }
+}
 
 export function dtrait (ids: Ids): Dtrait {
   const ms = Date.now()
-  let data = reports.get(ids.device_id)
-  if (data === undefined) {
-    data = ids.device_id ? new Badger(ids.device_id).report() : ''
-    reports.set(ids.device_id, data)
-  }
-  return { payload: proof(ids, ms), signal: String(ms), data, scene: String(SCENE) }
+  return { payload: proof(ids, ms), signal: String(ms), data: bar(ids, SCENE, ms), scene: String(SCENE) }
 }

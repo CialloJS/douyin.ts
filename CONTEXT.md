@@ -15,6 +15,8 @@
 | 不做 | 账号存储、密码/短信直登（passport-lite 密码表单不做，lite 传输层保留供 MFA 用）、karin 适配层 |
 | API | 分组式 `bot.域.动作`，统一两级结构；入口 `new Bot(...)` |
 | 依赖 | `ws`、`protobufjs`、`react`/`react-dom`（验证页 UMD）；无 karin / qrcode |
+| 版本 | 上报 41.5.0；低于该版本 passport 回 1049「应用版本过低或经非官方渠道下载」 |
+| 设备信任 | 扫码确认的 `error_code=7` 是设备无服务端信任，不是频控。服务端只认真机 TEE 签发的设备密钥（AndroidKeyStore + 厂商 attestation），软件密钥必判 `key-sign-result=3`。自注册的新 `device_id` 一律回 7；固定复用一枚已通过登录的 `device_id` 可过，token 被服务端轮换（151→125 字符）不影响 |
 
 ## 来源映射（参考项目 → 本项目）
 

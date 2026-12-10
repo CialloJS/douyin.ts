@@ -1,6 +1,9 @@
-import { Note, Tip, Warn } from '@/components/mdx/callout'
+---
+title: 错误处理
+description: SdkError 的四种来源
+---
 
-# 错误处理
+import { Note, Tip, Warn } from '@/components/mdx/callout'
 
 SDK 只把失败原样交回，不做错误码翻译、不拼描述、不重命名字段。SDK 判定为失败并主动抛出的错误都是 `SdkError`，细节全在 `data` 里；网络与运行时错误保持原生形态。
 
@@ -151,7 +154,7 @@ try {
 
   const d = e.data as { timeout?: number; status?: string; error_code?: number }
   if (d.error_code === 7) {
-    // 频控：SDK 已退避重试，仍失败说明此刻请求过于频繁，稍后再登录
+    // 设备信任：软件密钥过不了 TEE 校验，或此刻请求过于频繁
     return
   }
   if (d.timeout) {

@@ -11,7 +11,6 @@ import { Cpu } from './cpu.js';
 import { applyRelocs, ElfImage, mapImage, readInitArray } from './elf.js';
 import { Jit } from './jit.js';
 import { PageMem } from './mem.js';
-import { ALLOC_REPLAY } from './alloc.js';
 
 export const SO_BASE = 0x40000000;
 export const FROZEN_TS = 1794343920;
@@ -89,6 +88,8 @@ const IDX_SEM = new Map<number, string>([
   [208, 'SetByteArrayRegion'], [35, 'CallObjectMethodV'],
   [169, 'GetStringUTFChars'], [170, 'ReleaseStringUTFChars'],
   [38, 'CallBooleanMethodV'], [50, 'CallIntMethodV'], [62, 'CallVoidMethodV'],
+  [144, 'GetStaticFieldID'], [145, 'GetStaticObjectField'], [146, 'GetStaticBooleanField'],
+  [150, 'GetStaticIntField'], [151, 'GetStaticLongField'],
 ]);
 
 /** unidbg VaList64 的等价实现 */
@@ -232,6 +233,8 @@ export interface ColdOptions {
   deviceId?: string;
   /** setInstallID 的入参 */
   installId?: string;
+  /** 扩展 so（如 libbdsword）：只做初始化不进入签名入口，warmUp 后用 coldFn 调静态注册的 native */
+  extension?: boolean;
   /** 调试：在最终签名调用入口把 so/libc/栈 dump 到该目录（与 state_a 对拍用） */
   dumpDir?: string;
 }
@@ -252,6 +255,8 @@ export interface SoSignOptions {
   srand?: number;
   keyfix?: Uint8Array;
   verbose?: boolean;
+  /** Build/VERSION 静态字段：badger 靠 GetStaticFieldID 采集，缺值报告会退化成骨架 */
+  fields?: Record<string, string | number | boolean>;
   /** 打印前 N 条指令（调试用） */
   trace?: number;
   /** 打印最后 N 条指令（调试用） */
@@ -369,6 +374,9 @@ export class SoSigner {
   private readonly methods = new Map<number, [string, string, string, string]>(KNOWN_METHODS);
   private readonly midOf = new Map<string, number>();
   private readonly classes = new Map<number, string>();
+  /** 静态字段句柄 → 字段名（GetStaticFieldID 登记，取值时按名查 fields） */
+  private readonly fieldIds = new Map<number, string>();
+  private readonly fidOf = new Map<string, number>();
   private readonly fds = new Map<number, { kind: string; data: Uint8Array | null }>();
   private nextFd = 3;
   private tick = 0x100000;
@@ -395,6 +403,10 @@ export class SoSigner {
   readonly jniCount: Record<string, number> = {};
   readonly svcLog: number[] = [];
   readonly nstr: string[] = [];
+  /** SO 经 MS.b(0x1000022) 存的 KV（真机落 SharedPreferences，跨 report/getToken 复用） */
+  readonly keva = new Map<string, string>();
+  /** SO 通知「上报数据就绪」时的 long 句柄（MS.b op=0x2000001 的第三参） */
+  reportHandle = 0;
   /** tracePc 打开时记录的 pc 序列 */
   readonly pcSeq: number[] = [];
 
@@ -404,12 +416,15 @@ export class SoSigner {
   /** 与 Python oracle 对齐的指令序号（pcHook 命中也计数） */
   private pcIndex = 0;
 
+  private readonly fields: Record<string, string | number | boolean>;
+
   constructor(private readonly opts: SoSignOptions) {
     this.ts = opts.ts ?? FROZEN_TS;
     this.pid = opts.pid ?? PID;
     this.srand = opts.srand ?? (process.env.DY_SRAND ? Number(process.env.DY_SRAND) : null);
     this.keyfix = opts.keyfix ?? KEYFIX;
     this.verbose = opts.verbose ?? false;
+    this.fields = opts.fields ?? {};
     this.trace = opts.trace ?? 0;
     this.tailN = opts.tail ?? 0;
     this.tracePc = opts.tracePc ?? 0;
@@ -483,8 +498,9 @@ export class SoSigner {
     this.retPc = Number(cpu.x[30]);
   }
 
-  /** so 在 init_array 里把冻结毫秒缓存进若干全局，X-Medusa 的「距初始化耗时」取的就是它 */
+  /** so 在 init_array 里把冻结毫秒缓存进若干全局，X-Medusa 的「距初始化耗时」取的就是它；地址是 metasec 专有，小库（bdsword）直接跳过 */
   private patchInitTime(): void {
+    if (this.coldMeta.extent < 0x400000) return;
     const ms = this.ts * 1000 + Math.floor(FROZEN_SUB / 1000);
     const spec = ['469b98', '798020', 'ac2050', 'ad1008', 'ad12b0', '797118'];
     for (const a of spec) {
@@ -709,6 +725,38 @@ export class SoSigner {
       this.ret(cpu, mid);
       return;
     }
+    if (sem === 'GetStaticFieldID') {
+      // badger 只靠字段名取值，类名仅用于日志，句柄按「类+名」复用
+      const name = this.mem.cstr(x2);
+      const cls = this.classes.get(x1) ?? '?';
+      const key2 = `${cls}\u0000${name}`;
+      let fid = this.fidOf.get(key2);
+      if (fid === undefined) {
+        fid = this.nextHandle;
+        this.nextHandle += 0x10;
+        this.fidOf.set(key2, fid);
+        this.fieldIds.set(fid, name);
+      }
+      if (this.verbose) console.log(`[fid] ${cls}.${name} => 0x${fid.toString(16)}`);
+      this.ret(cpu, fid);
+      return;
+    }
+    if (sem === 'GetStaticObjectField' || sem === 'GetStaticBooleanField'
+      || sem === 'GetStaticIntField' || sem === 'GetStaticLongField') {
+      const name = this.fieldIds.get(x2) ?? '';
+      const v = this.fields[name];
+      if (v === undefined) {
+        if (this.verbose) console.log(`[fid] ${name || '?'} -> null`);
+        this.ret(cpu, 0);
+        return;
+      }
+      if (sem === 'GetStaticObjectField') {
+        this.ret(cpu, this.newHandle({ kind: 'string', val: String(v) }));
+        return;
+      }
+      this.ret(cpu, Number(v) | 0);
+      return;
+    }
     if (sem === 'CallObjectMethodV') {
       const o = this.obj(x1);
       const info = this.methods.get(x2);
@@ -769,13 +817,14 @@ export class SoSigner {
         const va = new VaList(this.mem, x3, info[3]);
         const op = va.next();
         va.next();
-        va.next();
+        // MS.b 第三参是 long（SO 数据句柄），report 通知时携带
+        const j = va.next();
         const a3 = va.next();
         const a4 = va.next();
         if (this.verbose) {
-          console.log(`[MS.b] op=${op} arg3=${JSON.stringify(this.obj(a3)?.val ?? null)} arg4=${JSON.stringify(this.obj(a4)?.val ?? null)}`);
+          console.log(`[MS.b] op=${op} j=0x${j.toString(16)} arg3=${JSON.stringify(this.obj(a3)?.val ?? null)} arg4=${JSON.stringify(this.obj(a4)?.val ?? null)}`);
         }
-        this.ret(cpu, this.msB(op, a3, a4));
+        this.ret(cpu, this.msB(op, j, a3, a4));
         return;
       }
       if (name === 'valueOf' && cls === 'java/lang/Boolean') {
@@ -926,13 +975,35 @@ export class SoSigner {
   }
 
   /** MsJni.callStaticObjectMethodV 里 MS.b 的等价语义 */
-  private msB(op: number, a3: number, a4: number): number {
-    void a3;
-    void a4;
-    if (op === 65537) return this.newHandle({ kind: 'string', val: '40.5.0' });
+  private msB(op: number, j: number, a3: number, a4: number): number {
+    if (op === 16777250) {
+      // keva readWrite：返回旧值（miss 为 null），同时记下新值
+      const key = this.str(a4);
+      const old = this.keva.get(key);
+      this.keva.set(key, this.str(a3));
+      if (this.verbose) console.log(`[keva] ${key} old=${old === undefined ? '<miss>' : old}`);
+      return old === undefined ? 0 : this.newHandle({ kind: 'string', val: old });
+    }
+    if (op === 33554433 || op === 33554434) {
+      // SO 通知「上报数据就绪」，long 句柄供后续 0x3000000/0x6000000 段拉取/释放
+      this.reportHandle = j;
+      return this.newHandle({ kind: 'boolean', val: true });
+    }
+    // j3 层：report 采集循环高频项（版本必须与请求头一致，否则报告自相矛盾）
+    if (op === 65537) return this.newHandle({ kind: 'string', val: '41.5.0' });
     if (op === 65538) return this.newHandle({ kind: 'string', val: 'com.ss.android.ugc.aweme' });
     if (op === 65539) return this.newHandle({ kind: 'string', val: '/data/user/0/com.ss.android.ugc.aweme/files' });
-    if (op === 33554433 || op === 33554434) return this.newHandle({ kind: 'boolean', val: true });
+    if (op === 65540) return this.newHandle({ kind: 'string', val: 'OK' });
+    if (op === 65541) return this.newHandle({ kind: 'objarray', val: [] });
+    // channel：真机读 ApplicationInfo.metaData，等价固定值
+    if (op === 65544) return this.newHandle({ kind: 'string', val: 'huawei_1128_64' });
+    // d3 层（0x10000000 段）：设备静态画像
+    if (op === 268435457) return this.newHandle({ kind: 'string', val: '1272*2603' });
+    if (op === 268435458 || op === 268435459) return this.newHandle({ kind: 'string', val: 'np' });
+    if (op === 268435463) return this.newHandle({ kind: 'string', val: '[]' });
+    if (op === 268435464) return this.newHandle({ kind: 'string', val: 'null[<!>]null[<!>]0[<!>]' });
+    // 0x1000000E/0F 必须返回 null：warmUp 里 SO 拿它做 SwitchManager 同步，
+    // 给了时间戳会污染初始化状态，frameSign/getFeatureHash 的 VM 程序直接变空（UD 同为 null）
     return 0;
   }
 
@@ -1662,6 +1733,7 @@ export class SoSigner {
     }
     for (;;) {
       if (cpu.pc === this.coldSentinel) break;
+      if (this.tracePc && this.pcSeq.length < this.tracePc) this.pcSeq.push(cpu.pc);
       const h = this.pcHooks.get(cpu.pc);
       if (h && h(cpu)) continue;
       if (hitSet && hitSet.has(cpu.pc)) {
@@ -1952,6 +2024,7 @@ export class SoSigner {
     for (;;) {
       const pc = cpu.pc;
       if (pc === this.coldSentinel) break;
+      if (this.tracePc && this.pcSeq.length < this.tracePc) this.pcSeq.push(pc);
       const off = pc - LO;
       const inCode = off >>> 0 < SPAN;
       // 只有落在「有 hook 的页」才需要查 Map；区间外的 pc 一律查
@@ -2546,8 +2619,10 @@ export class SoSigner {
     hook('__errno', (cpu) => ret(cpu, Number(cpu.tpidr) + 0x10));
     hook('__system_property_find', (cpu) => ret(cpu, 0));
     hook('__system_property_get', (cpu) => {
+      const name = this.str(A(cpu, 0));
       const v = A(cpu, 1);
       if (v) this.mem.write(v, 1, 0n);
+      if (this.verbose) console.log(`[libc] __system_property_get(${JSON.stringify(name)}) => ''`);
       ret32(cpu, 0);
     });
     hook('__system_property_read', (cpu) => ret32(cpu, 0));
@@ -2600,10 +2675,12 @@ export class SoSigner {
     hook('abort', () => { throw new Error('abort()'); });
   }
 
-  /** 签名阶段：按 oracle dlmalloc 序列回放地址（返回 0 表示未命中） */
+  /** 签名阶段：按 oracle dlmalloc 序列回放地址（返回 0 表示未命中）。
+   *  只按分配类型对齐、不校验 n：oracle 采样时的 URL/body 长度与运行时不同，
+   *  会让同一分配点的 n 变化（如 URL 拷贝 calloc n=len），按 n 匹配会整体错位。 */
   private replayAlloc(name: string, n: number): number {
     const list = this.replayList;
-    const eq = (i: number): boolean => i < list.length && list[i].name === name && list[i].n === n;
+    const eq = (i: number): boolean => i < list.length && list[i].name === name;
     let j = -1;
     if (eq(this.replayIdx)) j = this.replayIdx;
     else if (eq(this.replayIdx + 1)) {
@@ -2626,12 +2703,14 @@ export class SoSigner {
     return p;
   }
 
-  /** 载入 dlmalloc 分配序列（内嵌常量；SO_REPLAY 可覆盖为 alloc_or.txt 原始日志） */
+  /** 载入 dlmalloc 分配序列（仅 SO_REPLAY 显式指定时启用：内嵌 oracle 只对录制时的
+   *  URL/ body 成立，换 URL 会地址错位把 so 送进野指针；生产路径一律走 coldAlloc） */
   private loadReplay(): void {
     if (this.replayList.length) return;
     const path = process.env.SO_REPLAY;
-    const txt = path ? readFileSync(path, 'utf8') : ALLOC_REPLAY;
-    const re = path ? /^(\w+) n=(\d+) ret=0x([0-9a-f]+)/ : /^(\w+) (\d+) ([0-9a-f]+)/;
+    if (!path) return;
+    const txt = readFileSync(path, 'utf8');
+    const re = /^(\w+) n=(\d+) ret=0x([0-9a-f]+)/;
     for (const line of txt.split(/\r?\n/)) {
       const m = re.exec(line);
       if (m) this.replayList.push({ name: m[1], n: Number(m[2]), addr: parseInt(m[3], 16) });
@@ -2859,6 +2938,20 @@ export class SoSigner {
       if (this.verbose) console.log(`[cold] JNI_OnLoad -> 0x${v.toString(16)}`);
     }
     const exp = this.coldMeta.exports.get('Java_com_bytedance_mobsec_metasec_ml_MS_b');
+    // 显式声明的扩展 so（libbdsword 等）没有 native b：只做初始化，不进入签名入口
+    if (c.extension && this.warmOnly) {
+      this.warmOnly = false;
+      this.saveBaseline(0);
+      return {
+        headers: {},
+        stopReason: 'warm',
+        steps: this.steps,
+        jniCalls: { ...this.jniCount },
+        syscalls: [...new Set(this.svcLog)].sort((a, b) => a - b),
+        newStrings: this.nstr,
+        retObj: undefined,
+      };
+    }
     // native b 的入口：unidbg 侧即 state_a 快照的 pc（so+0x29b2b4）
     this.coldEntry = this.coldNative.get('b') ?? (exp ? SO_BASE + exp : SO_BASE + 0x29b2b4);
     if (!this.coldEntry) throw new Error('冷启动：找不到 native b（RegisterNatives/导出都没有）');
@@ -3007,6 +3100,25 @@ export class SoSigner {
     return this.obj(h);
   }
 
+  /** 调整时间桩（秒级），供 seed 复现等对拍实验用 */
+  setTs(ts: number): void {
+    this.ts = ts;
+  }
+
+  /** 把 Uint8Array 包成 Java byte[] 句柄（扩展 so 的入参用） */
+  makeBytes(v: Uint8Array): number {
+    return this.newHandle({ kind: 'bytearray', val: v });
+  }
+
+  /** 调试/上报数据拉取：按地址读 SO 线性内存（SO 内部 handle 指向 0x5200 段 heap 结构） */
+  memSlice(addr: number, size: number): Uint8Array {
+    return this.mem.slice(addr, size);
+  }
+
+  memCstr(addr: number, limit = 4096): string {
+    return this.mem.cstr(addr, limit);
+  }
+
   // ------------------------------------------------------ 预热复用（免重复冷启动）
 
   /**
@@ -3055,6 +3167,33 @@ export class SoSigner {
       newStrings: this.nstr,
       retObj: this.obj(retH),
     };
+  }
+
+  /** 预热基线上执行任意命令码；j 覆盖第三个 long（解密类调用传 0，manager 类传 handle2）；keep=true 不恢复基线（串联 report→body 等） */
+  callFast(op: number, opts: { a2?: number; j?: number; arg?: string; obj?: number; objArg?: string; bytes?: Uint8Array; ts?: number; url?: string; body?: Uint8Array; keep?: boolean } = {}): { ret: number; obj?: Obj; headers: Record<string, string>; steps: number; jniCalls: Record<string, number>; newStrings: string[] } {
+    if (!this.baseline) throw new Error('还没 warmUp()');
+    this.ts = opts.ts ?? Math.floor(Date.now() / 1000);
+    if (!opts.keep) {
+      this.restoreBaseline();
+      this.patchInitTime();
+    }
+    const b = this.baseline;
+    const a3 = opts.j ?? b.handle2;
+    const a4 = opts.arg === undefined ? 0 : this.newHandle({ kind: 'string', val: opts.arg });
+    const a5 = opts.bytes !== undefined
+      ? this.newHandle({ kind: 'bytearray', val: opts.bytes })
+      : opts.objArg !== undefined
+        ? this.newHandle({ kind: 'string', val: opts.objArg })
+        : opts.obj ?? 0;
+    if (opts.url !== undefined) {
+      const urlH = this.newHandle({ kind: 'string', val: opts.url });
+      const bodyH = opts.body ? this.newHandle({ kind: 'bytearray', val: opts.body }) : 0;
+      this.coldB(33554442, 0, b.handle2, urlH, 0);
+      const retH = this.coldB(op, opts.a2 ?? 0, a3, a4, a5 || bodyH);
+      return { ret: retH, obj: this.obj(retH), headers: this.parseHeaders(retH), steps: this.steps, jniCalls: { ...this.jniCount }, newStrings: [...this.nstr] };
+    }
+    const retH = this.coldB(op, opts.a2 ?? 0, a3, a4, a5);
+    return { ret: retH, obj: this.obj(retH), headers: this.parseHeaders(retH), steps: this.steps, jniCalls: { ...this.jniCount }, newStrings: [...this.nstr] };
   }
 
   /** 保存 init 完成时的内存页 + 句柄状态（signFast 的恢复原点） */

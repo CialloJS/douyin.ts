@@ -20,6 +20,8 @@ export class Auth {
   /** ticket-guard 短时票据：boot 响应头下发，业务请求缺它会被判未提供设备证明 */
   sec = ''
   secAt = 0
+  /** 服务端签发的客户端证书：真机扫码前必换，缺失时高风险账号会被直接判 7 */
+  cert = ''
   /** odin_tt 有效期约 31s，按同样节奏刷新预热 */
   warmAt = 0
 
@@ -56,6 +58,7 @@ export class Auth {
     this.verifiedWay = ''
     this.sec = ''
     this.secAt = 0
+    this.cert = ''
     this.warmAt = 0
   }
 

@@ -1,6 +1,9 @@
-import { Note, Warn } from '@/components/mdx/callout'
+---
+title: App 通道
+description: 设备注册、App 登录与推送入口
+---
 
-# App 通道
+import { Note, Warn } from '@/components/mdx/callout'
 
 `App` 走抖音 Android 客户端原生协议，与 `Bot` 的 web 协议是两条独立通道：设备注册、passport 登录、IM 加密 pb、Frontier 长连接都不共用代码，只共用消息解析所需的 IM schema。
 

@@ -1,0 +1,5 @@
+{
+  "title": "事件",
+  "defaultOpen": true,
+  "pages": ["message", "notice", "request", "voip", "read", "status", "connection"]
+}

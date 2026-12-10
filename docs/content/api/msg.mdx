@@ -1,6 +1,9 @@
-import { Note, Warn } from '@/components/mdx/callout'
+---
+title: msg
+description: 发送、回复、撤回、表情回应
+---
 
-# msg
+import { Note, Warn } from '@/components/mdx/callout'
 
 消息发送与交互，入口为 `bot.msg.*`。会话标识统一用 `chatId`（来自事件消息，或 `bot.frd.list()` / `bot.grp.list()` 的返回值），SDK 内部解析为会话地址。
 

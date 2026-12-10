@@ -29,6 +29,8 @@ export interface Dev {
   mccMnc: string
   ssmix: string
   appTheme: string
+  /** pad 设备：is_android_pad / is_pad_landscape 与 pad 扫码通道同源，混用手机画像会被判 7 */
+  pad: boolean
 }
 
 /** 设备标识：device_register 产出，调用方持久化后回传给 device()/login() */
@@ -54,7 +56,6 @@ export interface Ids {
   dtrait_version?: number
   bind_dtrait?: boolean
   device_dtrait?: string
-  device_dtrait_token?: string
   client_key?: string
   source?: string
   /** 注册时服务端下发的设备级 cookie（odin_tt 等），passport 会话缺它会被判 7 */

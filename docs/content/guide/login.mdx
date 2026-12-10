@@ -1,8 +1,21 @@
+---
+title: 登录
+description: 扫码、二次验证与会话持久化
+---
+
 import { Note, Tip, Warn } from '@/components/mdx/callout'
 
-# 登录
-
 `login()` 完成一次扫码登录并返回 `Session`。SDK 只负责协议：二维码渲染、验证页打开、验证码输入都通过回调交给调用方，且不会向磁盘写任何东西。
+
+## 现状
+
+| 项 | 现状 |
+|----|------|
+| 扫码链路 | 已跑通：用户确认后返回 `ok=true` 与 `sessionid`，后续可正常调用账号与 IM 接口 |
+| 设备信任 | 服务端只认真机 TEE 签发的设备密钥。自注册的新 `device_id` 在确认阶段回 `7`，软件密钥必被判 `key-sign-result=3` |
+| 可用做法 | 持久化并复用一枚已成功登录过的 `device` 身份；同一身份下 token 被服务端轮换（151→125 字符）不影响 |
+| 版本 | 上报 41.5.0；低于该版本 passport 回 `1049`「应用版本过低或经非官方渠道下载」 |
+| TEE 路线 | 未实现。TEE 私钥不可导出，只能让真机当签名 oracle（需 root + Frida 或实体机云手机） |
 
 ## 最小示例
 
@@ -190,6 +203,8 @@ if (session.device) fs.writeFileSync(file, JSON.stringify(session.device))
 注册失败时 SDK 会回退到由硬件种子派生的稳定标识，并打印 warn 日志；复用已持久化的身份仍然是最稳的做法。
 </Tip>
 
+扫码确认阶段回 `error_code=7` 时，多数情况不是频控，而是这台设备的身份没有服务端信任：服务端要求设备密钥由真机 TEE 签发（AndroidKeyStore + 厂商 attestation 证书链），纯软件生成的密钥会被判 `key-sign-result=3`。因此**自注册的新 `device_id` 无法通过扫码确认**；可行做法是持久化并复用一枚已经成功登录过的 `device_id`，同一身份下服务端轮换 token（151→125 字符）不影响。
+
 ## 复用登录态
 
 - 已存完整 `Session`：`new Bot(session)`，免扫码。
@@ -202,7 +217,8 @@ if (session.device) fs.writeFileSync(file, JSON.stringify(session.device))
 |----------------|------|------|
 | 含 `timeout` | 超时，用户未扫码或未完成验证 | 重新发起登录 |
 | `status` 为 `expired` | 二维码过期 | 重新取码 |
-| `error_code` 为 `7` | 访问过于频繁（已自动退避重试 3 次仍失败） | 稍等片刻再登录 |
+| `error_code` 为 `7` | 设备身份未获服务端信任（缺真机 TEE 证书），或访问过于频繁 | 复用已成功登录过的 `device` 身份；软件密钥无法通过 |
+| `error_code` 为 `1049` | 上报版本过低或非官方渠道 | 升级到 41.5.0 及以上 |
 | 含 `userId` | 登录已确认但会话里取不到 uid | 检查 Cookie，必要时重新登录 |
 
 完整判别方式见 [错误处理](/docs/guide/error)。

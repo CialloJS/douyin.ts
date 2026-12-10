@@ -93,7 +93,7 @@ function base (dev: Dev, ids: Ids): HeaderPair[] {
     ['user-agent', ua(dev)],
   ]
   if (ids.device_dtrait) list.splice(2, 0, ['x-tt-device-dtrait', ids.device_dtrait])
-  if (ids.device_dtrait_token) list.splice(2, 0, ['x-tt-device-dtrait-token', ids.device_dtrait_token])
+  if (ids.dtrait_token) list.splice(2, 0, ['x-tt-device-dtrait-token', ids.dtrait_token])
   if (ids.client_key) list.push(['x-bd-client-key', ids.client_key])
   return list
 }

@@ -75,6 +75,8 @@ export function request (opts: Req): Promise<Res> {
       },
       res => {
         const chunks: Buffer[] = []
+        // 服务端中途断连会在响应流上抛错，不接住会直接崩掉整个进程
+        res.on('error', reject)
         res.on('data', (c: Buffer) => chunks.push(c))
         res.on('end', () => {
           const raw = Buffer.concat(chunks)

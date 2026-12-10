@@ -139,6 +139,10 @@ export const C_SCVTF_SX = 110;
 export const C_UCVTF_SX = 111;
 export const C_VEC_ADD = 112;
 export const C_VEC_SUB = 113;
+/** INS (general)：GPR 写入 SIMD 单通道（bdsword 用它拼 v 寄存器） */
+export const C_INS_GEN = 123;
+/** INS (element)：v.d[index] = v.n[0] */
+export const C_VEC_INS_EL = 124;
 
 export const C_UNKNOWN = 0;
 
@@ -276,9 +280,14 @@ export function classify(w: number): number {
   if (eq(0xfffffc00, 0x9e220000)) return C_SCVTF_SX;
   if (eq(0xfffffc00, 0x9e230000)) return C_UCVTF_SX;
   if (eq(0xbf20fc00, 0x0e201c00)) return C_VEC_LOGIC;
+  // EOR(vector) 与 INS(element) 同掩码：bit29=1 的是 EOR，归逻辑运算（bdsword unpack 对拍依赖）
+  if (eq(0xbfe0fc00, 0x2e201c00) && ((w >>> 29) & 1) === 1) return C_VEC_LOGIC;
   if (eq(0xbf20fc00, 0x0e208400)) return C_VEC_ADD;
   if (eq(0xbf20fc00, 0x2e208400)) return C_VEC_SUB;
   if (eq(0xbfe0fc00, 0x0e003c00)) return C_VEC_UMOV;
+  // INS 两种形式（bit21=1 → 元素形式，bit21=0 → GPR 形式）
+  if (eq(0xbfe0fc00, 0x2e201c00)) return C_VEC_INS_EL;
+  if (eq(0xbfe0fc00, 0x0e001c00)) return C_INS_GEN;
   if (eq(0xbfe0fc00, 0x0e000c00)) return C_VEC_DUP_GEN;
   if (eq(0xbfe0fc00, 0x0e000400)) return C_VEC_DUP_EL;
   // AdvSIMD modified immediate（MOVI 的各 cmode；op 位被掩掉，故两种 op 都命中）
@@ -806,8 +815,9 @@ export class Cpu {
       this.setVhi(reg, (this.vhi(reg) & ~(mask << BigInt(s))) | (x << BigInt(s)));
     }
   }
-  /** 由 imm5 求元素位宽与 lane 下标 */
+  /** 由 imm5 求元素位宽与 lane 下标（imm5=0 视为 .b[0]，INS 的合法编码） */
   private imm5ToLane(imm5: number): { esize: number; index: number } {
+    if (imm5 === 0) return { esize: 8, index: 0 };
     const low = imm5 & -imm5;
     const size = 31 - Math.clz32(low);
     return { esize: 8 << size, index: imm5 >> (size + 1) };
@@ -2994,6 +3004,20 @@ export class Cpu {
         const { esize, index } = this.imm5ToLane((w >>> 16) & 0x1f);
         const val = this.getLane((w >>> 5) & 31, index, esize);
         this.wx(w & 31, Q === 1 ? val : val & MASK32);
+        return;
+      }
+      case C_INS_GEN: {
+        // INS v.d[index], x[n]：取 GPR 低 esize 位写入指定 lane
+        const { esize, index } = this.imm5ToLane((w >>> 16) & 0x1f);
+        const val = this.rx((w >>> 5) & 31) & ((1n << BigInt(esize)) - 1n);
+        this.setLane(w & 31, index, esize, val);
+        return;
+      }
+      case C_VEC_INS_EL: {
+        // INS v.d[index], v.n[0]：取源向量 lane0 写入目标指定 lane
+        const { esize, index } = this.imm5ToLane((w >>> 16) & 0x1f);
+        const val = this.getLane((w >>> 5) & 31, 0, esize);
+        this.setLane(w & 31, index, esize, val);
         return;
       }
       case C_VEC_DUP_GEN: {

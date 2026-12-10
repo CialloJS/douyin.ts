@@ -1,0 +1,5 @@
+{
+  "title": "App",
+  "defaultOpen": true,
+  "pages": ["index", "message", "events", "api"]
+}

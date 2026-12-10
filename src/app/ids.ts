@@ -31,7 +31,6 @@ export function fill (base: Partial<Ids> = {}): Ids {
     dtrait_version: base.dtrait_version,
     bind_dtrait: base.bind_dtrait,
     device_dtrait: base.device_dtrait,
-    device_dtrait_token: base.device_dtrait_token,
     client_key: base.client_key,
     cookie: base.cookie,
     source: base.source,

@@ -1,6 +1,9 @@
-import { Note } from '@/components/mdx/callout'
+---
+title: App 事件
+description: 独立 Frontier 长连接与事件分流
+---
 
-# App 事件
+import { Note } from '@/components/mdx/callout'
 
 `app.on(event, fn)` 与 `bot.on(event, fn)` 使用同一套事件名（`ImEventMap`），但数据来源是独立的 App Frontier 长连接，与 `Bot` 的 web 长连接互不影响。
 

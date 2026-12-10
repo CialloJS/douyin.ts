@@ -1,5 +1,6 @@
 /** Passport 登录请求体构造：表单串拼接、手机号规范化、MFA 与扫码表单 */
 import { xor5Hex } from './codec.js'
+import { QR_HOST } from './conf.js'
 import type { Time } from './conf.js'
 import type { CaptchaCredential, Dev, Ids, MfaCtx } from './types.js'
 
@@ -185,37 +186,71 @@ export function buildMfaQrCheckBody (token: string, d: MfaCtx): string {
   ], 'qr_code_verify'))
 }
 
-/** 扫码登录取码 */
+/** 账号 SDK 的 POST 层（AbstractC33331BkR.LIZLLL）给任何表单补的公共字段，取码/轮询同样带 */
+const SDK: Pair[] = [
+  ['account_sdk_source', 'app'],
+  ['passport_support_flow', 'choose_account,captcha,real_name_check,verify'],
+  ['multi_login', '1'],
+]
+
+/**
+ * 取码/轮询的账号 SDK 公共字段（模拟器抓包逐字段对齐）：
+ * 缺 is_vcd/reg_cookie_opt/版本号这些端上标识，服务端按非端上客户端处理，确认阶段直接回 7。
+ */
+const QR_SDK: Pair[] = [
+  ['is_vcd', '1'],
+  ['reg_cookie_opt', 'true'],
+  ['ttnet_sdk_version', '4.2.301.9-douyin'],
+  ['auth_sdk_version', '4.7.7-rc.23'],
+  ['account_app_language', 'zh'],
+  ['language', 'zh'],
+]
+
+/** 取码/轮询尾部公共字段，顺序照抓包 */
+const QR_TAIL: Pair[] = [
+  ['sec_sdk_version', '67765248'],
+  ['account_sdk_source', 'app'],
+  ['passport_support_flow', 'choose_account,captcha,real_name_check,verify'],
+]
+
+/** check_qrconnect 基础字段：官方 CheckQrConnectParams + 账号 SDK POST 公共参数 */
+function checkPairs (token: string): Pair[] {
+  return [
+    ...QR_SDK,
+    ['user_api_need_combine', '1'],
+    ['multi_login', '1'],
+    ['token', token],
+    ['scene', '0'],
+    ...QR_TAIL,
+    ['service', QR_HOST],
+    ['verify_sdk_version', '4.2.1.cn'],
+    ['is_from_iesaccountsaas', '1'],
+  ]
+}
+
+/** 扫码登录取码：官方 GetQrCodeParams，取码是唯一带 scheme 的扫码请求 */
 export function buildQrCodeBody (service = '', source = ''): string {
-  const list: Pair[] = []
+  const list: Pair[] = [...QR_SDK, ['source', source], ['multi_login', '1'], ['scene', '0'], ['need_logo', '1'], ...QR_TAIL]
   if (service) list.push(['service', service])
-  list.push(['scene', '0'], ['need_logo', '1'], ['source', source], ['is_from_iesaccountsaas', '1'])
+  list.push(['verify_sdk_version', '4.2.1.cn'], ['is_from_iesaccountsaas', '1'])
   return pairs(list)
 }
 
-/** 扫码登录轮询：真机 CheckQrConnect 只带这五个字段，source/need_logo 属于取码阶段 */
-export function buildQrCheckBody (token: string, service = 'aweme.snssdk.com'): string {
-  return pairs([
-    ['token', token],
-    ['service', service],
-    ['scene', '0'],
-    ['user_api_need_combine', '1'],
-    ['is_from_iesaccountsaas', '1'],
-  ])
+/**
+ * 扫码登录轮询：service 在官方参数里固定裸域 aweme.snssdk.com；
+ * need_logo/source 只属于取码，轮询带上会让服务端按另一个端处理确认。
+ */
+export function buildQrCheckBody (token: string): string {
+  return pairs(checkPairs(token))
 }
 
-/** MFA 通过后重放 check_qrconnect（body + biz_params + std_verify_way，不带 verify_ticket） */
-export function buildQrReplayBody (token: string, service: string, source: string, d: MfaCtx, verifyTicket: string, mobileTicket = '', way = 'mobile_sms_verify'): string {
+/** MFA 通过后重放 check_qrconnect（check 原字段 + biz_params + std_verify_way） */
+export function buildQrReplayBody (token: string, d: MfaCtx, verifyTicket: string, mobileTicket = '', way = 'mobile_sms_verify'): string {
   const ev = obj(d.event_params)
   const cp = obj(d.common_params)
   const scene = String(ev.verify_scene ?? cp.copywriting_key ?? 'self_secondary_verify')
   const list: Pair[] = [
-    ['token', token],
-    ['service', service],
-    ['scene', '0'],
-    ['need_logo', '1'],
-    ['source', source],
-    ['is_from_iesaccountsaas', '1'],
+    ...checkPairs(token),
     ['verify_way', way],
     ['std_verify_way', way],
     ['verify_scene', scene],
@@ -228,6 +263,19 @@ export function buildQrReplayBody (token: string, service: string, source: strin
     list.push([k, k === 'sms_code_key' ? xor5Hex(String(v)) : String(v)])
   }
   return pairs(list)
+}
+
+/**
+ * 设备信号上报：官方 BadgerNetworkHandler 的表单只有三个 badger 字段，
+ * 其余由账号 SDK 的 AbstractC33351BkT.LIZIZ 补（再多塞 flow 字段会被判 invalid_input）。
+ */
+export function buildSinr (scene: number, data: string, signal: string): string {
+  return pairs([
+    ['badger_payload_data', data],
+    ['badger_signal', signal],
+    ['badger_scene', String(scene)],
+    ...SDK,
+  ])
 }
 
 /** 设置-保存登录信息：device_record_status/set（2 打开 / 1 关闭） */

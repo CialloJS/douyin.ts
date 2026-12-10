@@ -1,0 +1,5 @@
+{
+  "title": "API",
+  "defaultOpen": true,
+  "pages": ["msg", "media", "sticker", "frd", "grp", "chat", "user", "social", "watch", "notice", "setting"]
+}
