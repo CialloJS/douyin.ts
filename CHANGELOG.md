@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.13](https://github.com/CialloJS/douyin.ts/compare/v0.6.12...v0.6.13) (2026-12-11)
+
+
+### Features
+
+* 打通 App 扫码登录并迁移文档站 ([ee34fd1](https://github.com/CialloJS/douyin.ts/commit/ee34fd1316d5d75b828a8b6bbe035eaa6c62639d))
+
 ## [0.6.12](https://github.com/CialloJS/douyin.ts/compare/v0.6.11...v0.6.12) (2026-11-24)
 
 
