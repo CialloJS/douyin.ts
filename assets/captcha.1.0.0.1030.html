@@ -1,0 +1,266 @@
+<!-- CAPTCHA_VERSION=1.0.0.1030 -->
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8">
+  <meta http-equiv="X-UA-Compatible" content="IE=edge">
+  <meta name="viewport" content="width=device-width,initial-scale=1,minimum-scale=1,maximum-scale=1,user-scalable=no" />
+  <title>验证码</title>
+  <script>window.gfdatav1={"env":"prod","envName":"prod","runtime":"node","ver":"1.0.0.1030","canary":0,"idc":"lq","region":"cn","vdc":"lq","vregion":"China-North","extra":{"canaryType":null}}</script><script>
+    (function (win, export_obj) {
+      win['LogAnalyticsObject'] = export_obj;
+      if (!win[export_obj]) {
+        function _collect() {
+          _collect.q.push(arguments);
+        }
+        _collect.q = _collect.q || [];
+        win[export_obj] = _collect;
+      }
+      win[export_obj].l = +new Date();
+    })(window, 'collectEvent');
+  </script>
+  <script>
+    window.__VC_TIME_STAGE__ = {
+      html: new Date().getTime()
+    }
+    function parseURL(qs) {
+      var obj = {};
+      if (typeof qs !== 'string' || qs.length === 0) {
+        return obj;
+      }
+      var regexp = /\+/g;
+      qs = qs.split('&');
+      var len = qs.length;
+      for (var i = 0; i < len; ++i) {
+        var x = qs[i].replace(regexp, '%20'),
+          idx = x.indexOf('='),
+          kstr, vstr, k, v;
+        if (idx >= 0) {
+          kstr = x.substring(0, idx);
+          vstr = x.substring(idx + 1, x.length);
+        }
+        k = decodeURIComponent(kstr);
+        v = decodeURIComponent(vstr);
+        obj[k] = v;
+      }
+      return obj;
+    };
+    var queryObj = parseURL(window.location.search.slice(1));
+    function isModernize() {
+      try {
+        // 安卓客户端有缓存机制，不走modernize版本
+        if (queryObj.os_type === '0') {
+          return false
+        }
+        if (
+          Math.hypot
+          && typeof ArrayBuffer !== "undefined"
+          && typeof DataView !== "undefined"
+          && typeof Map !== "undefined"
+          && typeof Set !== "undefined"
+          && typeof Uint8Array !== "undefined" && Uint8Array.from
+          && typeof Uint32Array !== "undefined" && Uint32Array.from
+          && Object.assign
+          && Array.prototype.fill
+          && Array.from
+          && Promise.allSettled
+          && String.prototype.padStart
+        ) {
+          return true
+        }
+      } catch (err) { }
+      return false
+    }
+    var isModern = isModernize()
+  </script>
+  <script>
+      ; (function (w, d, u, b, n, pc, ga, ae, po, s, p, e, t, pp) {
+        pc = 'precollect'; ga
+          = 'getAttribute'; ae = 'addEventListener'; po = 'PerformanceObserver'; s = function
+            (m) {
+            p = [].slice.call(arguments); p.push(Date.now(), location.href); (m == pc ?
+              s.p.a : s.q).push(p)
+          }; s.q = []; s.p = { a: [] }; w[n] = s; e =
+            document.createElement('script'); e.src = u + '?bid=' + b + '&globalName=' +
+              n; e.crossOrigin = u.indexOf('sdk-web') > 0 ? 'anonymous' :
+                'use-credentials'; d.getElementsByTagName('head')[0].appendChild(e); if (ae in w) {
+                  s.pcErr = function (e) {
+                    e = e || w.event; t = e.target || e.srcElement; if (t
+                      instanceof Element || t instanceof HTMLElement) {
+                      if (t[ga]('integrity')) { w[n](pc, 'sri', t[ga]('href') || t[ga]('src')) } else {
+                        w[n](pc, 'st', {
+                          tagName:
+                            t.tagName, url: t[ga]('href') || t[ga]('src')
+                        })
+                      }
+                    } else { w[n](pc, 'err', e.error) }
+                  }; s.pcRej = function (e) {
+                    e = e || w.event; w[n](pc, 'reject',
+                      e.reason || (e.detail && e.detail.reason))
+                  }; w[ae]('error', s.pcErr,
+                    true); w[ae]('unhandledrejection', s.pcRej,
+                      true);
+                }; if ('PerformanceLongTaskTiming' in w) {
+                  pp = s.pp = {
+                    entries: []
+                  }; pp.observer = new PerformanceObserver(function (l) {
+                    pp.entries =
+                      pp.entries.concat(l.getEntries())
+                  }); pp.observer.observe({
+                    entryTypes:
+                      ['longtask', 'largest-contentful-paint', 'layout-shift']
+                  })
+                }
+      })(window, document, 'https://lf3-short.ibytedapm.com/slardar/fe/sdk-web/browser.cn.js', 'rmc_verifycenter', 'bdCaptcha_slardar')
+  </script>
+  <style>
+    body,
+    html {
+      margin: 0;
+      padding: 0;
+    }
+  </style>
+  <script>
+    var miniProgram = null
+    if (queryObj.from === 'miniprogram') {
+      var isTTWebView = queryObj.platform == 'tt-miniapp'
+      var script = document.createElement('script')
+      document.head.appendChild(script)
+      script.src = isTTWebView ? 'https://lf3-cdn-tos.bytegoofy.com/obj/goofy/developer/jssdk/jssdk-1.2.1.js' : 'https://res.wx.qq.com/open/js/jweixin-1.3.2.js'
+      script.onload = function () {
+        miniProgram = isTTWebView ? tt.miniProgram : wx.miniProgram
+      }
+      var logScript = document.createElement('script')
+      document.head.appendChild(logScript)
+      logScript.src = 'https://lf3-cdn-tos.bytescm.com/obj/static/log-sdk/collect/5.0/collect.js'
+      logScript.onload = function () {
+        window.collectEvent('init', {
+          app_id: 2018,
+          channel: 'cn',
+        })
+        window.collectEvent('config', {
+          user_unique_id: queryObj.fp,
+          evtParams: {}
+        })
+        window.collectEvent('start')
+      }
+      var miniRem = document.documentElement.clientWidth / 375 * 115
+      queryObj.baseEM = miniRem
+      queryObj.hideCloseBtn = 'true'
+
+      document.addEventListener('DOMContentLoaded', function () {
+        document.body.style.display = 'flex'
+        document.body.style.justifyContent = 'center'
+      })
+    }
+    var backupDomain = ['lf-rc2.yhgfb-cn-static.com', 'lf-rc1.yhgfb-cn-static.com'];
+    var captchaTheme = {};
+    if (queryObj.theme) {
+      try {
+        captchaTheme = JSON.parse(queryObj.theme);
+      } catch (err) { };
+    }
+    var verify_data = {};
+    if (queryObj.verify_data) {
+      try {
+        verify_data = JSON.parse(queryObj.verify_data);
+      } catch (err) { };
+    }
+    var envObj = {}
+    if (queryObj.env) {
+      try {
+        envObj = JSON.parse(queryObj.env);
+      } catch (err) { };
+    }
+    window.bdCaptcha_slardar('context.merge', {
+      aid: queryObj.aid,
+      product_host: envObj.product_host,
+      vc_version: envObj.vc_version,
+      h5_check_version: envObj.h5_check_version,
+      pageId: queryObj.pageId,
+      os_type: queryObj.os_type || '-1',
+      isModern: isModern ? '1' : '0',
+      device: queryObj.device_model || '0',
+      log_id: verify_data.log_id,
+      isParent: window.parent === window ? '1' : '0'
+    })
+    window.bdCaptcha_slardar('init', {
+      bid: 'rmc_verifycenter',
+      userId: queryObj.from === 'iframe' ? queryObj.fp : queryObj.did,
+      deviceId: queryObj.did || '0',
+      release: "1.0.0.1030"
+    })
+    window.bdCaptcha_slardar('start')
+    function scriptOnload() {
+      var captcha = new window.bdCaptcha.CaptchaVerify({
+        info: {
+          aid: queryObj.aid,
+          appName: queryObj.appName,
+          lang: queryObj.lang, // 'ru-RU'
+          did: queryObj.did,
+          fp: queryObj.fp,
+          repoId: queryObj.repoId,
+          pageId: queryObj.pageId
+        },
+        ele: "captcha_container",
+        host: queryObj.host,
+        baseEM: queryObj.baseEM,
+        viewport: queryObj.viewport === 'false' ? false : true,
+        hideCloseBtn: queryObj.hideCloseBtn === 'true',
+        theme: captchaTheme,
+        env: envObj,
+        extraConfig: queryObj.extraConfig,
+        static_domain: queryObj.static_domain,
+        successCb: function (result) {
+          console.log("successCb", result);
+          if (miniProgram) {
+            miniProgram.postMessage({
+              data: {
+                status: "success"
+              }
+            })
+            miniProgram.navigateBack()
+          }
+        },
+        closeCb: function () {
+          console.log("closeCb");
+          if (miniProgram) {
+            miniProgram.postMessage({
+              data: {
+                status: "close"
+              }
+            })
+            miniProgram.navigateBack()
+          }
+        },
+        feedbackSubmitCb: function () {
+          console.log("feedbackSubmitCb");
+        },
+        log: function (data) {
+          window.collectEvent('turing_verify_sdk', data)
+        }
+      });
+
+      captcha.init();
+      captcha.render(queryObj.verify_data || +queryObj.challenge_code);
+    }
+
+    function scriptOnerror(script) {
+      if (backupDomain.length && script && script.src) {
+        var newScript = document.createElement('script');
+        newScript.src = script.src.replace(/([\w-]+(\.[\w-]+)+)/, backupDomain.pop());
+        newScript.onload = scriptOnload.bind(newScript, newScript);
+        newScript.onerror = scriptOnerror.bind(newScript, newScript);
+        document.getElementsByTagName('head')[0].appendChild(newScript);
+      }
+    }
+  </script>
+</head>
+
+<body>
+  <div id="captcha_container"></div>
+<script onload="scriptOnload(this)" onerror="scriptOnerror(this)" crossorigin="anonymous" src="https://lf-rc1.yhgfb-cn-static.com/obj/rc-verifycenter/rmc-captcha/1.0.0.1030/captcha.js"></script>
+</body>
+
+</html>
